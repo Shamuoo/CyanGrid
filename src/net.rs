@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::stdout;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 const SERVICE_TYPE: &str = "_quilter._udp.local.";
@@ -18,6 +18,7 @@ const DEFAULT_PORT: u16 = 7420;
 pub fn start_discovery(
     local_manifest: &NodeManifest,
     peer_count: Arc<AtomicUsize>,
+    peers_out: Arc<Mutex<Vec<NodeManifest>>>,
 ) -> Result<(), String> {
     let mdns = ServiceDaemon::new().map_err(|e| format!("Failed to create mDNS daemon: {e}"))?;
 
@@ -56,6 +57,9 @@ pub fn start_discovery(
                     if peer.node_id != local_manifest.node_id
                         && seen_peers.insert(peer.node_id.clone())
                     {
+                        if let Ok(mut guard) = peers_out.lock() {
+                            guard.push(peer.clone());
+                        }
                         peer_count.store(seen_peers.len(), Ordering::Relaxed);
 
                         let mut out = stdout();
@@ -67,9 +71,10 @@ pub fn start_discovery(
                             ResetColor
                         );
                         println!(
-                            "{} ({}) | Cores: {} | Free RAM: {} MB | GPU: {} [{}]",
+                            "{} ({}) @ {} | Cores: {} | Free RAM: {} MB | GPU: {} [{}]",
                             peer.node_id,
                             peer.arch,
+                            peer.addr,
                             peer.cpu_cores,
                             peer.ram_free_mb,
                             peer.gpu.name,
