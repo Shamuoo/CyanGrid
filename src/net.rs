@@ -1,16 +1,24 @@
 use crate::manifest::NodeManifest;
 use crossterm::{
-    execute,
+    cursor, execute,
     style::{Color, Print, ResetColor, SetForegroundColor},
+    terminal::{Clear, ClearType},
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::stdout;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 const SERVICE_TYPE: &str = "_quilter._udp.local.";
 const DEFAULT_PORT: u16 = 7420;
 
-pub fn start_discovery(local_manifest: &NodeManifest) -> Result<(), String> {
+pub fn start_discovery(
+    local_manifest: &NodeManifest,
+    peer_count: Arc<AtomicUsize>,
+) -> Result<(), String> {
     let mdns = ServiceDaemon::new().map_err(|e| format!("Failed to create mDNS daemon: {e}"))?;
 
     let mut properties = HashMap::new();
@@ -37,19 +45,21 @@ pub fn start_discovery(local_manifest: &NodeManifest) -> Result<(), String> {
         .browse(SERVICE_TYPE)
         .map_err(|e| format!("Failed to browse mDNS service: {e}"))?;
 
-    let mut out = stdout();
-    let _ = execute!(
-        out,
-        SetForegroundColor(Color::Cyan),
-        Print("[STATUS: WORKING] Broadcasting on LAN & listening for peers...\n\n"),
-        ResetColor
-    );
+    let mut seen_peers: HashSet<String> = HashSet::new();
+
+    println!("Broadcasting on LAN & listening for peers...\n");
 
     while let Ok(event) = receiver.recv() {
         if let ServiceEvent::ServiceResolved(info) = event {
             if let Some(raw_manifest) = info.get_property_val_str("manifest") {
                 if let Ok(peer) = serde_json::from_str::<NodeManifest>(raw_manifest) {
-                    if peer.node_id != local_manifest.node_id {
+                    if peer.node_id != local_manifest.node_id
+                        && seen_peers.insert(peer.node_id.clone())
+                    {
+                        peer_count.store(seen_peers.len(), Ordering::Relaxed);
+
+                        let mut out = stdout();
+                        let _ = execute!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine));
                         let _ = execute!(
                             out,
                             SetForegroundColor(Color::Green),
