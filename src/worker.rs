@@ -118,7 +118,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
         .collect();
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
-contents: ¶ms_vec,
+contents: params_vec.as_slice(),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let byte_len = (count as u64) * std::mem::size_of::<u32>() as u64;
