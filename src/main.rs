@@ -1,19 +1,23 @@
 mod manifest;
 mod net;
 mod probe;
+mod web;
 mod worker;
 
-use manifest::{ComputeTask, NodeManifest, TaskKind};
+use manifest::{ComputeTask, GpuCaps, NodeManifest, TaskKind};
 use probe::DEFAULT_TASK_PORT;
 use std::sync::{atomic::AtomicUsize, Arc, Mutex};
 use std::time::Duration;
 use tokio::time;
+use web::DEFAULT_WEB_PORT;
 
 struct CliConfig {
     run_tests: bool,
     no_status: bool,
     start_port: u16,
+    web_port: u16,
     job_end: u64,
+    peers: Vec<String>,
 }
 
 fn parse_args() -> CliConfig {
@@ -22,7 +26,9 @@ fn parse_args() -> CliConfig {
         run_tests: false,
         no_status: false,
         start_port: DEFAULT_TASK_PORT,
+        web_port: DEFAULT_WEB_PORT,
         job_end: 10_000_000,
+        peers: Vec::new(),
     };
 
     let mut i = 0;
@@ -38,11 +44,25 @@ fn parse_args() -> CliConfig {
                     i += 1;
                 }
             }
+            "--web-port" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Ok(p) = val.parse::<u16>() {
+                        cfg.web_port = p;
+                    }
+                    i += 1;
+                }
+            }
             "--end" => {
                 if let Some(val) = args.get(i + 1) {
                     if let Ok(e) = val.parse::<u64>() {
                         cfg.job_end = e.max(1);
                     }
+                    i += 1;
+                }
+            }
+            "--peer" => {
+                if let Some(val) = args.get(i + 1) {
+                    cfg.peers.push(val.clone());
                     i += 1;
                 }
             }
@@ -59,7 +79,7 @@ async fn run_cluster_demo(
     peers: Arc<Mutex<Vec<NodeManifest>>>,
     job_end: u64,
 ) {
-    // Allow mDNS a short window to discover peers on the LAN
+    // Allow UDP discovery a short window to spot nearby nodes
     time::sleep(Duration::from_secs(3)).await;
 
     let peer_snapshot: Vec<NodeManifest> = peers
@@ -99,7 +119,6 @@ async fn run_cluster_demo(
         }));
     }
 
-    // Route a GPU compute task to a node advertising a GPU
     let gpu_target = worker::pick_gpu_node(local_manifest, &peer_snapshot);
     let gpu_target_id = gpu_target.node_id.clone();
     let gpu_target_addr = gpu_target.addr.clone();
@@ -174,6 +193,33 @@ async fn main() {
     let peer_count = Arc::new(AtomicUsize::new(0));
     let peers_list: Arc<Mutex<Vec<NodeManifest>>> = Arc::new(Mutex::new(Vec::new()));
 
+    // Link any peers passed via --peer <ip:port>
+    for peer_addr in &cfg.peers {
+        let probe_task = ComputeTask {
+            task_id: "startup-link".to_string(),
+            kind: TaskKind::SumSquaresRange { start: 0, end: 10 },
+        };
+        if let Ok(res) = worker::send_task_to_peer(peer_addr, &probe_task).await {
+            println!("[PEER LINKED] {peer_addr} (probe {} ms)", res.duration_ms);
+            net::register_peer(
+                NodeManifest {
+                    node_id: format!("peer-{peer_addr}"),
+                    addr: peer_addr.clone(),
+                    arch: "linked".to_string(),
+                    cpu_cores: 0,
+                    ram_free_mb: 0,
+                    gpu: GpuCaps {
+                        present: false,
+                        name: "Unknown".to_string(),
+                        backend: "Linked".to_string(),
+                    },
+                },
+                &peers_list,
+                &peer_count,
+            );
+        }
+    }
+
     if !cfg.no_status {
         let status_manifest = local_manifest.clone();
         let status_peers = Arc::clone(&peer_count);
@@ -182,13 +228,28 @@ async fn main() {
         });
     }
 
-    let demo_manifest = local_manifest.clone();
+    let udp_manifest = local_manifest.clone();
+    let udp_peers = Arc::clone(&peer_count);
+    let udp_list = Arc::clone(&peers_list);
+    tokio::spawn(async move {
+        net::start_udp_discovery(udp_manifest, udp_peers, udp_list).await;
+    });
+
+    let web_manifest = local_manifest.clone();
+    let web_peers = Arc::clone(&peers_list);
+    let web_pcount = Arc::clone(&peer_count);
+    let web_port = cfg.web_port;
+    tokio::spawn(async move {
+        web::start_web_server(web_port, web_manifest, web_peers, web_pcount).await;
+    });
+
+    let demo_manifest = local_manifest;
     let demo_peers = Arc::clone(&peers_list);
     let job_end = cfg.job_end;
     tokio::spawn(async move {
         run_cluster_demo(&demo_manifest, demo_peers, job_end).await;
     });
-    
-let _ = tokio::signal::ctrl_c().await;
+
+    let _ = tokio::signal::ctrl_c().await;
     println!("\n[SHUTDOWN] Stopping Quilter node...");
 }
