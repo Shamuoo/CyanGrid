@@ -252,11 +252,35 @@ pub fn execute_task_local(worker_id: &str, task: &ComputeTask) -> TaskResult {
     }
 }
 
-pub async fn start_task_server(node_id: String, port: u16) -> Result<(), String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
-        .map_err(|e| format!("Failed to bind task listener on port {port}: {e}"))?;
+pub async fn bind_task_listener(start_port: u16) -> Result<(TcpListener, u16), String> {
+    for offset in 0..20_u16 {
+        let candidate = start_port.saturating_add(offset);
+        match TcpListener::bind(("0.0.0.0", candidate)).await {
+            Ok(listener) => {
+                if offset > 0 {
+                    println!(
+                        "[PORT FALLBACK] Port {start_port} busy; bound task server to {candidate}"
+                    );
+                }
+                return Ok((listener, candidate));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to bind task listener on port {candidate}: {e}"
+                ));
+            }
+        }
+    }
 
+    Err(format!(
+        "No free task port found in range {}..{}",
+        start_port,
+        start_port.saturating_add(19)
+    ))
+}
+
+pub async fn serve_task_listener(node_id: String, listener: TcpListener) -> Result<(), String> {
     loop {
         let (socket, _peer_addr) = match listener.accept().await {
             Ok(conn) => conn,
@@ -346,7 +370,17 @@ pub async fn send_task_to_peer(peer_addr: &str, task: &ComputeTask) -> Result<Ta
         .map_err(|e| format!("Invalid result JSON: {e}"))
 }
 
-pub async fn run_builtin_tests(manifest: &NodeManifest, port: u16) {
+pub fn pick_gpu_node<'a>(
+    local: &'a NodeManifest,
+    peers: &'a [NodeManifest],
+) -> &'a NodeManifest {
+    if local.gpu.present {
+        return local;
+    }
+    peers.iter().find(|p| p.gpu.present).unwrap_or(local)
+}
+
+pub async fn run_builtin_tests(manifest: &NodeManifest, bound_port: u16) {
     println!("\n=== Running Built-In Single-Node Compute Tests ===");
 
     let cpu_task = ComputeTask {
@@ -377,7 +411,7 @@ pub async fn run_builtin_tests(manifest: &NodeManifest, port: u16) {
         Err(err) => println!("[WARN] GPU wgpu Test   -> skipped/failed ({err})"),
     }
 
-    let loopback_addr = format!("127.0.0.1:{port}");
+    let loopback_addr = format!("127.0.0.1:{bound_port}");
     let tcp_task = ComputeTask {
         task_id: "test-tcp-loopback".to_string(),
         kind: TaskKind::SumSquaresRange {
