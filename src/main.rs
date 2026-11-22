@@ -189,17 +189,5 @@ async fn main() {
         run_cluster_demo(&demo_manifest, demo_peers, job_end).await;
     });
 
-    let discovery_manifest = local_manifest;
-    let discovery_peers = Arc::clone(&peer_count);
-    let discovery_list = Arc::clone(&peers_list);
-
-let _ = tokio::signal::ctrl_c().await;
+ let _ = tokio::signal::ctrl_c().await;
     println!("\n[SHUTDOWN] Stopping Quilter node...");
-    .await;
-
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => eprintln!("\n[ERROR] Network discovery failed: {err}"),
-        Err(join_err) => eprintln!("\n[ERROR] Discovery task panicked: {join_err}"),
-    }
-}
