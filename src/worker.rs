@@ -15,14 +15,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use wgpu::util::DeviceExt;
-
 pub fn print_running_banner(manifest: &NodeManifest) {
     let mut out = stdout();
     let _ = execute!(
         out,
         SetForegroundColor(Color::Green),
         Print("========================================================\n"),
-        Print("  QUILTER NODE: INSTALLED & WORKING ON SYSTEM\n"),
+        Print("  CYANGRID NODE: INSTALLED & WORKING ON SYSTEM\n"),
+        Print("  Designed by Cyan Tech\n"),
         Print("========================================================\n"),
         ResetColor
     );
@@ -116,9 +116,9 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
         .iter()
         .flat_map(|v| v.to_ne_bytes())
         .collect();
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+  let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
-contents: params_vec.as_slice(),
+        contents: params_vec.as_slice(),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let byte_len = (count as u64) * std::mem::size_of::<u32>() as u64;
