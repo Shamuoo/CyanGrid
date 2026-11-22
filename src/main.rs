@@ -188,6 +188,7 @@ async fn main() {
     tokio::spawn(async move {
         run_cluster_demo(&demo_manifest, demo_peers, job_end).await;
     });
-
- let _ = tokio::signal::ctrl_c().await;
+    
+let _ = tokio::signal::ctrl_c().await;
     println!("\n[SHUTDOWN] Stopping Quilter node...");
+}
