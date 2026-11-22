@@ -12,3 +12,4 @@ mdns-sd = "0.22"
 wgpu = "29.0"
 pollster = "0.4"
 uuid = { version = "1", features = ["v4"] }
+crossterm = "0.29"
