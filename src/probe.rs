@@ -3,7 +3,7 @@ use std::net::UdpSocket;
 use sysinfo::System;
 use uuid::Uuid;
 
-pub const TASK_PORT: u16 = 7421;
+pub const DEFAULT_TASK_PORT: u16 = 7421;
 
 fn detect_local_ip() -> String {
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
@@ -41,13 +41,14 @@ pub fn probe_gpu() -> GpuCaps {
     }
 }
 
-pub fn collect_manifest() -> NodeManifest {
-let mut sys = System::new_all().expect("Failed to initialize sysinfo System");    sys.refresh_all();
+pub fn collect_manifest(port: u16) -> NodeManifest {
+    let mut sys = System::new_all().expect("Failed to initialize sysinfo System");
+    sys.refresh_all();
     let ip = detect_local_ip();
 
     NodeManifest {
         node_id: format!("quilt-{}", &Uuid::new_v4().to_string()[..8]),
-        addr: format!("{ip}:{TASK_PORT}"),
+        addr: format!("{ip}:{port}"),
         arch: std::env::consts::ARCH.to_string(),
         cpu_cores: sys.cpus().len(),
         ram_free_mb: sys.available_memory() / 1024 / 1024,
