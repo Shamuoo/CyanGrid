@@ -1,90 +1,88 @@
 use crate::manifest::NodeManifest;
-use crossterm::{
-    cursor, execute,
-    style::{Color, Print, ResetColor, SetForegroundColor},
-    terminal::{Clear, ClearType},
-};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::{HashMap, HashSet};
-use std::io::stdout;
+use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::time;
 
-const SERVICE_TYPE: &str = "_quilter._udp.local.";
-const DEFAULT_PORT: u16 = 7420;
+pub const DISCOVERY_UDP_PORT: u16 = 7423;
 
-pub fn start_discovery(
-    local_manifest: &NodeManifest,
+pub fn register_peer(
+    manifest: NodeManifest,
+    peers_list: &Arc<Mutex<Vec<NodeManifest>>>,
+    peer_count: &Arc<AtomicUsize>,
+) {
+    if let Ok(mut guard) = peers_list.lock() {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|p| p.node_id == manifest.node_id || p.addr == manifest.addr)
+        {
+            *existing = manifest;
+        } else {
+            guard.push(manifest);
+        }
+        peer_count.store(guard.len(), Ordering::Relaxed);
+    }
+}
+
+pub async fn start_udp_discovery(
+    local_manifest: NodeManifest,
     peer_count: Arc<AtomicUsize>,
-    peers_out: Arc<Mutex<Vec<NodeManifest>>>,
-) -> Result<(), String> {
-    let mdns = ServiceDaemon::new().map_err(|e| format!("Failed to create mDNS daemon: {e}"))?;
+    peers_list: Arc<Mutex<Vec<NodeManifest>>>,
+) {
+    let bind_addr: SocketAddr = format!("0.0.0.0:{DISCOVERY_UDP_PORT}").parse().unwrap();
+    let socket = match UdpSocket::bind(bind_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("\n[UDP DISCOVERY WARN] Bind {bind_addr} failed: {e}");
+            return;
+        }
+    };
+    let _ = socket.set_broadcast(true);
 
-    let mut properties = HashMap::new();
-    let manifest_json = serde_json::to_string(local_manifest)
-        .map_err(|e| format!("Failed to serialize manifest: {e}"))?;
-    properties.insert("manifest".to_string(), manifest_json);
+    let announce_bytes = match serde_json::to_vec(&local_manifest) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
 
-    let host_name = format!("{}.local.", local_manifest.node_id);
-    let service_info = ServiceInfo::new(
-        SERVICE_TYPE,
-        &local_manifest.node_id,
-        &host_name,
-        "",
-        DEFAULT_PORT,
-        Some(properties),
-    )
-    .map_err(|e| format!("Failed to build service info: {e}"))?
-    .enable_addr_auto();
+    // Sender task: announce every 2s to broadcast + localhost
+    let send_socket = Arc::new(socket);
+    let recv_socket = Arc::clone(&send_socket);
+    let sender_local = local_manifest.clone();
 
-    mdns.register(service_info)
-        .map_err(|e| format!("Failed to register mDNS service: {e}"))?;
+    tokio::spawn(async move {
+        let mut ticker = time::interval(Duration::from_secs(2));
+        loop {
+            ticker.tick().await;
+            let _ = send_socket
+                .send_to(&announce_bytes, format!("255.255.255.255:{DISCOVERY_UDP_PORT}"))
+                .await;
+            let _ = send_socket
+                .send_to(&announce_bytes, format!("127.0.0.1:{DISCOVERY_UDP_PORT}"))
+                .await;
+        }
+    });
 
-    let receiver = mdns
-        .browse(SERVICE_TYPE)
-        .map_err(|e| format!("Failed to browse mDNS service: {e}"))?;
-
-    let mut seen_peers: HashSet<String> = HashSet::new();
-
-    println!("Broadcasting on LAN & listening for peers...\n");
-
-    while let Ok(event) = receiver.recv() {
-        if let ServiceEvent::ServiceResolved(info) = event {
-            if let Some(raw_manifest) = info.get_property_val_str("manifest") {
-                if let Ok(peer) = serde_json::from_str::<NodeManifest>(raw_manifest) {
-                    if peer.node_id != local_manifest.node_id
-                        && seen_peers.insert(peer.node_id.clone())
+    // Receiver task: listen for peer manifests
+    let mut buf = vec![0_u8; 8192];
+    loop {
+        match recv_socket.recv_from(&mut buf).await {
+            Ok((len, _src)) => {
+                if let Ok(remote) = serde_json::from_slice::<NodeManifest>(&buf[..len]) {
+                    if remote.node_id != sender_local.node_id
+                        && remote.addr != sender_local.addr
                     {
-                        if let Ok(mut guard) = peers_out.lock() {
-                            guard.push(peer.clone());
-                        }
-                        peer_count.store(seen_peers.len(), Ordering::Relaxed);
-
-                        let mut out = stdout();
-                        let _ = execute!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine));
-                        let _ = execute!(
-                            out,
-                            SetForegroundColor(Color::Green),
-                            Print("[PEER WORKING] "),
-                            ResetColor
-                        );
-                        println!(
-                            "{} ({}) @ {} | Cores: {} | Free RAM: {} MB | GPU: {} [{}]",
-                            peer.node_id,
-                            peer.arch,
-                            peer.addr,
-                            peer.cpu_cores,
-                            peer.ram_free_mb,
-                            peer.gpu.name,
-                            peer.gpu.backend
-                        );
+                        register_peer(remote, &peers_list, &peer_count);
                     }
                 }
             }
+            Err(e) => {
+                eprintln!("\n[UDP DISCOVERY WARN] Recv error: {e}");
+                time::sleep(Duration::from_millis(250)).await;
+            }
         }
     }
-
-    Ok(())
 }
