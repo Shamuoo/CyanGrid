@@ -79,7 +79,6 @@ async fn run_cluster_demo(
     peers: Arc<Mutex<Vec<NodeManifest>>>,
     job_end: u64,
 ) {
-    // Allow UDP discovery a short window to spot nearby nodes
     time::sleep(Duration::from_secs(3)).await;
 
     let peer_snapshot: Vec<NodeManifest> = peers
@@ -193,7 +192,6 @@ async fn main() {
     let peer_count = Arc::new(AtomicUsize::new(0));
     let peers_list: Arc<Mutex<Vec<NodeManifest>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Link any peers passed via --peer <ip:port>
     for peer_addr in &cfg.peers {
         let probe_task = ComputeTask {
             task_id: "startup-link".to_string(),
@@ -235,6 +233,12 @@ async fn main() {
         net::start_udp_discovery(udp_manifest, udp_peers, udp_list).await;
     });
 
+    let prune_peers = Arc::clone(&peer_count);
+    let prune_list = Arc::clone(&peers_list);
+    tokio::spawn(async move {
+        net::start_heartbeat_pruner(prune_peers, prune_list).await;
+    });
+
     let web_manifest = local_manifest.clone();
     let web_peers = Arc::clone(&peers_list);
     let web_pcount = Arc::clone(&peer_count);
@@ -251,5 +255,5 @@ async fn main() {
     });
 
     let _ = tokio::signal::ctrl_c().await;
-    println!("\n[SHUTDOWN] Stopping Quilter node...");
+    println!("\n[SHUTDOWN] Stopping CyanGrid node...");
 }
