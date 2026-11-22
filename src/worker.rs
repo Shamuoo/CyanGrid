@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use wgpu::util::DeviceExt;
+
 pub fn print_running_banner(manifest: &NodeManifest) {
     let mut out = stdout();
     let _ = execute!(
@@ -77,7 +78,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
     .map_err(|e| format!("No wgpu adapter available: {e}"))?;
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("quilter-compute-device"),
+        label: Some("cyangrid-compute-device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         memory_hints: Default::default(),
@@ -116,11 +117,12 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
         .iter()
         .flat_map(|v| v.to_ne_bytes())
         .collect();
-  let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
         contents: params_vec.as_slice(),
         usage: wgpu::BufferUsages::UNIFORM,
     });
+
     let byte_len = (count as u64) * std::mem::size_of::<u32>() as u64;
     let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("storage-buffer"),
@@ -346,8 +348,9 @@ async fn handle_task_client(socket: TcpStream, worker_id: &str) -> Result<(), St
 }
 
 pub async fn send_task_to_peer(peer_addr: &str, task: &ComputeTask) -> Result<TaskResult, String> {
-    let stream = TcpStream::connect(peer_addr)
+    let stream = time::timeout(Duration::from_secs(4), TcpStream::connect(peer_addr))
         .await
+        .map_err(|_| format!("Connect to {peer_addr} timed out"))?
         .map_err(|e| format!("Connect to {peer_addr} failed: {e}"))?;
 
     let (reader, mut writer) = stream.into_split();
@@ -362,9 +365,9 @@ pub async fn send_task_to_peer(peer_addr: &str, task: &ComputeTask) -> Result<Ta
     writer.flush().await.map_err(|e| format!("Flush error: {e}"))?;
 
     let mut lines = BufReader::new(reader).lines();
-    let resp_line = lines
-        .next_line()
+    let resp_line = time::timeout(Duration::from_secs(10), lines.next_line())
         .await
+        .map_err(|_| format!("Read result from {peer_addr} timed out"))?
         .map_err(|e| format!("Read result error: {e}"))?
         .ok_or_else(|| "Peer closed connection before returning result".to_string())?;
 
