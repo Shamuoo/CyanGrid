@@ -1,0 +1,14 @@
+services:
+  quilter-main:
+    build: .
+    command: ["--port", "7421", "--web-port", "7422", "--no-status"]
+    ports:
+      - "7421:7421"
+      - "7422:7422"
+      - "7423:7423/udp"
+
+  quilter-worker:
+    build: .
+    command: ["--port", "7431", "--web-port", "7432", "--peer", "quilter-main:7421", "--no-status"]
+    depends_on:
+      - quilter-main
