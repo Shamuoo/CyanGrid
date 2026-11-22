@@ -1,4 +1,4 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind, TaskResult};
+use crate::manifest::{ComputeTask, GpuCaps, NodeManifest, TaskKind, TaskResult};
 use crossterm::{
     cursor, execute,
     style::{Color, Print, ResetColor, SetForegroundColor},
@@ -29,15 +29,22 @@ pub fn print_running_banner(manifest: &NodeManifest) {
     );
 
     println!(
-        "Node ID  : {}\nTask Addr: {}\nArch     : {}\nCPU Cores: {}\nFree RAM : {} MB\nGPU      : {} ({})\n",
+        "Node ID  : {}\nTask Addr: {}\nArch     : {}\nCPU Cores: {}\nFree RAM : {} MB\nStorage  : {} MB free",
         manifest.node_id,
         manifest.addr,
         manifest.arch,
         manifest.cpu_cores,
         manifest.ram_free_mb,
-        manifest.gpu.name,
-        manifest.gpu.backend
+        manifest.storage_free_mb
     );
+
+    for gpu in &manifest.gpus {
+        println!(
+            "GPU [{}]  : {} ({}, {})",
+            gpu.index, gpu.name, gpu.backend, gpu.device_type
+        );
+    }
+    println!();
 }
 
 pub async fn start_status_line(manifest: NodeManifest, peer_count: Arc<AtomicUsize>) {
@@ -50,6 +57,7 @@ pub async fn start_status_line(manifest: NodeManifest, peer_count: Arc<AtomicUsi
         let mins = elapsed / 60;
         let secs = elapsed % 60;
         let peers = peer_count.load(Ordering::Relaxed);
+        let gpu_count = manifest.gpus.iter().filter(|g| g.present).count();
 
         let mut out = stdout();
         let _ = execute!(
@@ -60,23 +68,26 @@ pub async fn start_status_line(manifest: NodeManifest, peer_count: Arc<AtomicUsi
             Print("[WORKING] "),
             ResetColor,
             Print(format!(
-                "Node: {} | Peers: {} | RAM: {}MB | GPU: {} | Uptime: {:02}:{:02}",
-                manifest.node_id, peers, manifest.ram_free_mb, manifest.gpu.backend, mins, secs
+                "Node: {} | Peers: {} | RAM: {}MB | GPUs: {} ({}) | Uptime: {:02}:{:02}",
+                manifest.node_id,
+                peers,
+                manifest.ram_free_mb,
+                gpu_count,
+                manifest.gpu.backend,
+                mins,
+                secs
             ))
         );
         let _ = out.flush();
     }
 }
 
-fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> {
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .map_err(|e| format!("No wgpu adapter available: {e}"))?;
-
+fn run_gpu_scale_add_on_adapter(
+    adapter: wgpu::Adapter,
+    count: u32,
+    scale: u32,
+    bias: u32,
+) -> Result<u128, String> {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("cyangrid-compute-device"),
         required_features: wgpu::Features::empty(),
@@ -113,13 +124,13 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
 
-    let params_vec: Vec<u8> = [count, scale, bias, 0_u32]
+    let params_bytes: Vec<u8> = [count, scale, bias, 0_u32]
         .iter()
         .flat_map(|v| v.to_ne_bytes())
         .collect();
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
-        contents: params_vec.as_slice(),
+        contents: params_bytes.as_slice(),
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
@@ -232,6 +243,66 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
     Ok(total)
 }
 
+pub fn run_gpu_scale_add(
+    count: u32,
+    scale: u32,
+    bias: u32,
+    gpu_index: Option<usize>,
+) -> Result<u128, String> {
+    let instance = wgpu::Instance::default();
+    let adapters: Vec<wgpu::Adapter> =
+        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+
+    if adapters.is_empty() {
+        return Err("No wgpu adapter available".to_string());
+    }
+
+    if let Some(target_idx) = gpu_index {
+        let adapter = adapters
+            .into_iter()
+            .nth(target_idx)
+            .ok_or_else(|| format!("GPU adapter index {target_idx} out of range"))?;
+        return run_gpu_scale_add_on_adapter(adapter, count, scale, bias);
+    }
+
+    // Multi-GPU dispatch: split elements across all available adapters and run in parallel
+    let num_gpus = adapters.len() as u32;
+    let chunk = count / num_gpus;
+    let remainder = count % num_gpus;
+
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for (i, adapter) in adapters.into_iter().enumerate() {
+            let idx_u32 = i as u32;
+            let items = if i as u32 + 1 == num_gpus {
+                chunk + remainder
+            } else {
+                chunk
+            };
+            let base_offset = idx_u32 * chunk;
+            threads.push(scope.spawn(move || -> Result<u128, String> {
+                if items == 0 {
+                    return Ok(0);
+                }
+                // out[i] = (base_offset + local_i) * scale + bias
+                //        = local_i * scale + (bias + base_offset * scale)
+                let adjusted_bias = bias.wrapping_add(base_offset.wrapping_mul(scale));
+                run_gpu_scale_add_on_adapter(adapter, items, scale, adjusted_bias)
+            }));
+        }
+
+        let mut grand_sum: u128 = 0;
+        for t in threads {
+            match t.join() {
+                Ok(Ok(part)) => grand_sum += part,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("Multi-GPU worker thread panicked".to_string()),
+            }
+        }
+        Ok(grand_sum)
+    })
+}
+
 pub fn execute_task_local(worker_id: &str, task: &ComputeTask) -> TaskResult {
     let start_time = Instant::now();
 
@@ -243,9 +314,12 @@ pub fn execute_task_local(worker_id: &str, task: &ComputeTask) -> TaskResult {
                 x * x
             })
             .sum(),
-        TaskKind::GpuScaleAdd { count, scale, bias } => {
-            run_gpu_scale_add(*count, *scale, *bias).unwrap_or(0)
-        }
+        TaskKind::GpuScaleAdd {
+            count,
+            scale,
+            bias,
+            gpu_index,
+        } => run_gpu_scale_add(*count, *scale, *bias, *gpu_index).unwrap_or(0),
     };
 
     TaskResult {
@@ -379,10 +453,23 @@ pub fn pick_gpu_node<'a>(
     local: &'a NodeManifest,
     peers: &'a [NodeManifest],
 ) -> &'a NodeManifest {
-    if local.gpu.present {
+    if local.gpu.present || local.gpus.iter().any(|g| g.present) {
         return local;
     }
-    peers.iter().find(|p| p.gpu.present).unwrap_or(local)
+    peers
+        .iter()
+        .find(|p| p.gpu.present || p.gpus.iter().any(|g| g.present))
+        .unwrap_or(local)
+}
+
+pub fn empty_gpu_placeholder() -> GpuCaps {
+    GpuCaps {
+        index: 0,
+        present: false,
+        name: "Unknown".to_string(),
+        backend: "Linked".to_string(),
+        device_type: "Unknown".to_string(),
+    }
 }
 
 pub async fn run_builtin_tests(manifest: &NodeManifest, bound_port: u16) {
@@ -407,13 +494,13 @@ pub async fn run_builtin_tests(manifest: &NodeManifest, bound_port: u16) {
     );
 
     let gpu_start = Instant::now();
-    match run_gpu_scale_add(262_144, 3, 1) {
+    match run_gpu_scale_add(262_144, 3, 1, None) {
         Ok(gpu_sum) => println!(
-            "[PASS] GPU wgpu Test   -> sum={}, time={} ms",
+            "[PASS] GPU Multi-Test -> sum={}, time={} ms",
             gpu_sum,
             gpu_start.elapsed().as_millis()
         ),
-        Err(err) => println!("[WARN] GPU wgpu Test   -> skipped/failed ({err})"),
+        Err(err) => println!("[WARN] GPU Multi-Test -> skipped/failed ({err})"),
     }
 
     let loopback_addr = format!("127.0.0.1:{bound_port}");
