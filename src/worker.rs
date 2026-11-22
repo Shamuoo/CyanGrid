@@ -112,13 +112,15 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32) -> Result<u128, String> 
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
 
-    let params_arr: [u32; 4] = [count, scale, bias, 0];
+    let params_vec: Vec<u8> = [count, scale, bias, 0_u32]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
-        contents: bytemuck::cast_slice(¶ms_arr),
+        contents: ¶ms_vec,
         usage: wgpu::BufferUsages::UNIFORM,
     });
-
     let byte_len = (count as u64) * std::mem::size_of::<u32>() as u64;
     let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("storage-buffer"),
