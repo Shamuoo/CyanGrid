@@ -1,12 +1,12 @@
 use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
-use crate::worker::send_task_to_peer;
-use std::net::SocketAddr;
+use crate::worker::{empty_gpu_placeholder, send_task_to_peer};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::time;
 
 pub const DISCOVERY_UDP_PORT: u16 = 7423;
@@ -89,7 +89,98 @@ pub async fn start_udp_discovery(
     }
 }
 
-/// Periodically probes peers with a tiny task and prunes any node that fails to respond.
+pub async fn start_subnet_scanner(
+    local_manifest: NodeManifest,
+    peer_count: Arc<AtomicUsize>,
+    peers_list: Arc<Mutex<Vec<NodeManifest>>>,
+) {
+    let local_ip_str = local_manifest.addr.split(':').next().unwrap_or("127.0.0.1");
+    let parsed_ip: Option<Ipv4Addr> = local_ip_str.parse::<IpAddr>().ok().and_then(|ip| match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    });
+
+    let mut ticker = time::interval(Duration::from_secs(12));
+    loop {
+        ticker.tick().await;
+
+        let mut candidate_ips: Vec<Ipv4Addr> = vec![Ipv4Addr::new(127, 0, 0, 1)];
+        if let Some(ip) = parsed_ip {
+            let [a, b, c, _] = ip.octets();
+            for host in 1..=254_u8 {
+                let cand = Ipv4Addr::new(a, b, c, host);
+                if cand != ip {
+                    candidate_ips.push(cand);
+                }
+            }
+        }
+
+        let ports: [u16; 6] = [7421, 7422, 7423, 7424, 7425, 7426];
+
+        for batch in candidate_ips.chunks(32) {
+            let mut futs = Vec::new();
+            for &ip in batch {
+                for &port in &ports {
+                    let target = format!("{ip}:{port}");
+                    if target == local_manifest.addr {
+                        continue;
+                    }
+                    let already_known = peers_list
+                        .lock()
+                        .map(|g| g.iter().any(|p| p.addr == target))
+                        .unwrap_or(false);
+                    if already_known {
+                        continue;
+                    }
+
+                    let peers_ref = Arc::clone(&peers_list);
+                    let count_ref = Arc::clone(&peer_count);
+                    futs.push(tokio::spawn(async move {
+                        let connect_ok = time::timeout(
+                            Duration::from_millis(180),
+                            TcpStream::connect(&target),
+                        )
+                        .await;
+                        if let Ok(Ok(stream)) = connect_ok {
+                            drop(stream);
+                            let ping = ComputeTask {
+                                task_id: "net-scan-probe".to_string(),
+                                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
+                            };
+                            if time::timeout(
+                                Duration::from_millis(600),
+                                send_task_to_peer(&target, &ping),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                let gpu = empty_gpu_placeholder();
+                                register_peer(
+                                    NodeManifest {
+                                        node_id: format!("peer-{target}"),
+                                        addr: target.clone(),
+                                        arch: "discovered".to_string(),
+                                        cpu_cores: 0,
+                                        ram_free_mb: 0,
+                                        storage_free_mb: 0,
+                                        gpu: gpu.clone(),
+                                        gpus: vec![gpu],
+                                    },
+                                    &peers_ref,
+                                    &count_ref,
+                                );
+                            }
+                        }
+                    }));
+                }
+            }
+            for f in futs {
+                let _ = f.await;
+            }
+        }
+    }
+}
+
 pub async fn start_heartbeat_pruner(
     peer_count: Arc<AtomicUsize>,
     peers_list: Arc<Mutex<Vec<NodeManifest>>>,
