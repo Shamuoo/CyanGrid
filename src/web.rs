@@ -1,0 +1,356 @@
+use crate::manifest::{ComputeTask, NodeManifest, TaskKind, TaskResult};
+use crate::net::register_peer;
+use crate::worker::{pick_gpu_node, send_task_to_peer};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+pub const DEFAULT_WEB_PORT: u16 = 7422;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobLogEntry {
+    pub timestamp: String,
+    pub summary: String,
+}
+
+#[derive(Deserialize)]
+struct LinkRequest {
+    addr: String,
+}
+
+#[derive(Deserialize)]
+struct CpuJobRequest {
+    end: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GpuJobRequest {
+    count: Option<u32>,
+    scale: Option<u32>,
+    bias: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct StatusResponse<'a> {
+    local: &'a NodeManifest,
+    peers: Vec<NodeManifest>,
+    logs: Vec<JobLogEntry>,
+}
+
+fn push_log(logs: &Arc<Mutex<Vec<JobLogEntry>>>, summary: String) {
+    if let Ok(mut g) = logs.lock() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| format!("{}s", d.as_secs()))
+            .unwrap_or_else(|_| "0s".to_string());
+        g.insert(0, JobLogEntry { timestamp: ts, summary });
+        if g.len() > 50 {
+            g.truncate(50);
+        }
+    }
+}
+
+const DASHBOARD_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TesseraOS / Quilter — Node & Cluster Control</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; color: #38bdf8; }
+    .sub { color: #94a3b8; margin-bottom: 20px; font-size: 0.9rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: #f8fafc; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-weight: 600; }
+    input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; font-size: 0.9rem; }
+    input { background: #0f172a; color: #f8fafc; }
+    button { background: #0284c7; color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button:hover { background: #0369a1; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .log { font-family: ui-monospace, monospace; font-size: 0.82rem; max-height: 240px; overflow-y: auto; background: #0f172a; padding: 10px; border-radius: 8px; }
+    .log div { padding: 4px 0; border-bottom: 1px solid #1e293b; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; background: #065f46; color: #6ee7b7; }
+  </style>
+</head>
+<body>
+  <h1>Quilter / TesseraOS Cluster Console</h1>
+  <div class="sub" id="local-info">Loading local node...</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Link Node Directly</h2>
+      <div class="row">
+        <input id="peer-addr" placeholder="e.g. 192.168.1.52:7421" />
+        <button onclick="linkPeer()">Link Peer</button>
+      </div>
+      <div class="sub" style="margin:0">Links a node over TCP even if mDNS/broadcast is blocked.</div>
+    </div>
+
+    <div class="card">
+      <h2>Dispatch Compute Job</h2>
+      <div class="row">
+        <input id="cpu-end" type="number" value="10000000" style="width:140px" />
+        <button onclick="runCpu()">Run Split CPU Job</button>
+      </div>
+      <div class="row">
+        <button onclick="runGpu()">Run GPU Compute (wgpu)</button>
+        <button onclick="refresh()">Refresh Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom: 20px;">
+    <h2>Connected Nodes (<span id="peer-count">0</span> peers)</h2>
+    <table>
+      <thead>
+        <tr><th>Node ID</th><th>Address</th><th>Arch</th><th>Cores</th><th>Free RAM</th><th>GPU</th></tr>
+      </thead>
+      <tbody id="peers-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Cluster Event & Job Log</h2>
+    <div class="log" id="logs"></div>
+  </div>
+
+  <script>
+    async function refresh() {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+      const loc = data.local;
+      document.getElementById('local-info').innerHTML =
+        `<span class="badge">ONLINE</span> <b>${loc.node_id}</b> (${loc.addr}) • ${loc.arch} • ${loc.cpu_cores} cores • ${loc.ram_free_mb} MB free • GPU: ${loc.gpu.name} [${loc.gpu.backend}]`;
+
+      document.getElementById('peer-count').textContent = data.peers.length;
+      const tbody = document.getElementById('peers-body');
+      tbody.innerHTML = '';
+      for (const p of data.peers) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${p.node_id}</td><td>${p.addr}</td><td>${p.arch}</td><td>${p.cpu_cores}</td><td>${p.ram_free_mb} MB</td><td>${p.gpu.name} (${p.gpu.backend})</td>`;
+        tbody.appendChild(tr);
+      }
+
+      const logsDiv = document.getElementById('logs');
+      logsDiv.innerHTML = data.logs.map(l => `<div>[${l.timestamp}] ${l.summary}</div>`).join('');
+    }
+
+    async function linkPeer() {
+      const addr = document.getElementById('peer-addr').value.trim();
+      if (!addr) return;
+      const r = await fetch('/api/link', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({addr}) });
+      const txt = await r.text();
+      alert(txt);
+      refresh();
+    }
+
+    async function runCpu() {
+      const end = Number(document.getElementById('cpu-end').value || 10000000);
+      const r = await fetch('/api/run-cpu', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({end}) });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function runGpu() {
+      const r = await fetch('/api/run-gpu', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({count:262144, scale:3, bias:1}) });
+      alert(await r.text());
+      refresh();
+    }
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>
+"##;
+
+pub async fn start_web_server(
+    web_port: u16,
+    local_manifest: NodeManifest,
+    peers_list: Arc<Mutex<Vec<NodeManifest>>>,
+    peer_count: Arc<AtomicUsize>,
+) {
+    let addr = format!("0.0.0.0:{web_port}");
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(l) => {
+            println!("[WEB UI] Listening at http://0.0.0.0:{web_port}");
+            l
+        }
+        Err(e) => {
+            eprintln!("\n[WEB UI WARN] Failed to bind {addr}: {e}");
+            return;
+        }
+    };
+
+    let logs: Arc<Mutex<Vec<JobLogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+
+    loop {
+        let (mut socket, _) = match listener.accept().await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+
+        let local = local_manifest.clone();
+        let peers = Arc::clone(&peers_list);
+        let pcount = Arc::clone(&peer_count);
+        let logs_ref = Arc::clone(&logs);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).await.is_err() {
+                return;
+            }
+
+            let mut content_len: usize = 0;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).await.is_err() || hdr == "\r\n" || hdr.is_empty() {
+                    break;
+                }
+                if let Some(val) = hdr.to_lowercase().strip_prefix("content-length:") {
+                    content_len = val.trim().parse().unwrap_or(0);
+                }
+            }
+
+            let mut body = vec![0_u8; content_len.min(65536)];
+            if content_len > 0 && content_len <= 65536 {
+                let _ = reader.read_exact(&mut body).await;
+            }
+            let body_str = String::from_utf8_lossy(&body).to_string();
+
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+
+            let (status, content_type, resp_body) = match (method, path) {
+                ("GET", "/") => ("200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.to_string()),
+                ("GET", "/api/status") => {
+                    let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
+                    let l_vec = logs_ref.lock().map(|g| g.clone()).unwrap_or_default();
+                    let payload = serde_json::to_string(&StatusResponse {
+                        local: &local,
+                        peers: p_vec,
+                        logs: l_vec,
+                    })
+                    .unwrap_or_else(|_| "{}".to_string());
+                    ("200 OK", "application/json", payload)
+                }
+                ("POST", "/api/link") => {
+                    match serde_json::from_str::<LinkRequest>(&body_str) {
+                        Ok(req) => {
+                            let ping_task = ComputeTask {
+                                task_id: "link-probe".to_string(),
+                                kind: TaskKind::SumSquaresRange { start: 0, end: 10 },
+                            };
+                            match send_task_to_peer(&req.addr, &ping_task).await {
+                                Ok(res) => {
+                                    let linked = NodeManifest {
+                                        node_id: format!("peer-{}", req.addr),
+                                        addr: req.addr.clone(),
+                                        arch: "linked".to_string(),
+                                        cpu_cores: 0,
+                                        ram_free_mb: 0,
+                                        gpu: crate::manifest::GpuCaps {
+                                            present: false,
+                                            name: "Unknown".to_string(),
+                                            backend: "Linked".to_string(),
+                                        },
+                                    };
+                                    register_peer(linked, &peers, &pcount);
+                                    let msg = format!("Linked {} (probe {} ms)", req.addr, res.duration_ms);
+                                    push_log(&logs_ref, msg.clone());
+                                    ("200 OK", "text/plain", msg)
+                                }
+                                Err(e) => ("400 Bad Request", "text/plain", format!("Link failed: {e}")),
+                            }
+                        }
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    }
+                }
+                ("POST", "/api/run-cpu") => {
+                    let end = serde_json::from_str::<CpuJobRequest>(&body_str)
+                        .ok()
+                        .and_then(|r| r.end)
+                        .unwrap_or(10_000_000)
+                        .max(1);
+
+                    let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
+                    let mut targets = vec![(local.node_id.clone(), local.addr.clone())];
+                    for p in p_vec {
+                        targets.push((p.node_id, p.addr));
+                    }
+
+                    let chunks = targets.len().max(1) as u64;
+                    let step = end / chunks;
+                    let mut total: u128 = 0;
+
+                    for (idx, (nid, addr)) in targets.into_iter().enumerate() {
+                        let start = idx as u64 * step;
+                        let c_end = if idx as u64 + 1 == chunks {
+                            end
+                        } else {
+                            (idx as u64 + 1) * step
+                        };
+                        let task = ComputeTask {
+                            task_id: format!("web-cpu-{idx}"),
+                            kind: TaskKind::SumSquaresRange { start, end: c_end },
+                        };
+                        match send_task_to_peer(&addr, &task).await {
+                            Ok(r) => total += r.value,
+                            Err(e) => push_log(&logs_ref, format!("Chunk error on {nid}: {e}")),
+                        }
+                    }
+
+                    let summary = format!("CPU job (0..{end}) across {chunks} node(s) -> total={total}");
+                    push_log(&logs_ref, summary.clone());
+                    ("200 OK", "text/plain", summary)
+                }
+                ("POST", "/api/run-gpu") => {
+                    let req = serde_json::from_str::<GpuJobRequest>(&body_str).unwrap_or(GpuJobRequest {
+                        count: Some(262_144),
+                        scale: Some(3),
+                        bias: Some(1),
+                    });
+                    let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
+                    let gpu_node = pick_gpu_node(&local, &p_vec);
+                    let task = ComputeTask {
+                        task_id: "web-gpu-0".to_string(),
+                        kind: TaskKind::GpuScaleAdd {
+                            count: req.count.unwrap_or(262_144),
+                            scale: req.scale.unwrap_or(3),
+                            bias: req.bias.unwrap_or(1),
+                        },
+                    };
+                    match send_task_to_peer(&gpu_node.addr, &task).await {
+                        Ok(res) => {
+                            let summary = format!(
+                                "GPU job on {} -> sum={}, time={} ms",
+                                gpu_node.node_id, res.value, res.duration_ms
+                            );
+                            push_log(&logs_ref, summary.clone());
+                            ("200 OK", "text/plain", summary)
+                        }
+                        Err(e) => ("500 Internal Server Error", "text/plain", format!("GPU job failed: {e}")),
+                    }
+                }
+                _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+    }
+}
