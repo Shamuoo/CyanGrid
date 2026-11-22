@@ -5,10 +5,7 @@ mod worker;
 
 use manifest::{ComputeTask, NodeManifest, TaskKind};
 use probe::TASK_PORT;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{atomic::AtomicUsize, Arc, Mutex};
 use std::time::Duration;
 use tokio::time;
 
@@ -54,14 +51,20 @@ async fn run_cluster_demo(local_manifest: &NodeManifest, peers: Arc<Mutex<Vec<No
 
     let mut grand_total: u128 = 0;
     for h in handles {
-        if let Ok(Ok((node_id, res))) = h.await {
-            grand_total += res.value;
-            println!(
-                "\n[CHUNK RESULT] {} via {} -> sum={}, time={} ms",
-                res.task_id, node_id, res.value, res.duration_ms
-            );
-        } else if let Ok(Err(err)) = h.await {
-            eprintln!("\n[CHUNK ERR] {err}");
+        match h.await {
+            Ok(Ok((node_id, res))) => {
+                grand_total += res.value;
+                println!(
+                    "\n[CHUNK RESULT] {} via {} -> sum={}, time={} ms",
+                    res.task_id, node_id, res.value, res.duration_ms
+                );
+            }
+            Ok(Err(err)) => {
+                eprintln!("\n[CHUNK ERR] {err}");
+            }
+            Err(join_err) => {
+                eprintln!("\n[CHUNK JOIN ERR] {join_err}");
+            }
         }
     }
 
