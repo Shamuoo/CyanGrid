@@ -42,8 +42,7 @@ pub fn probe_gpu() -> GpuCaps {
 }
 
 pub fn collect_manifest() -> NodeManifest {
-    let mut sys = System::new_all().unwrap_or_else(|_| System::new());
-    sys.refresh_all();
+let mut sys = System::new_all().expect("Failed to initialize sysinfo System");    sys.refresh_all();
     let ip = detect_local_ip();
 
     NodeManifest {
