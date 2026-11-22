@@ -1,4 +1,5 @@
-use crate::manifest::NodeManifest;
+use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
+use crate::worker::send_task_to_peer;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -48,7 +49,6 @@ pub async fn start_udp_discovery(
         Err(_) => return,
     };
 
-    // Sender task: announce every 2s to broadcast + localhost
     let send_socket = Arc::new(socket);
     let recv_socket = Arc::clone(&send_socket);
     let sender_local = local_manifest.clone();
@@ -58,7 +58,10 @@ pub async fn start_udp_discovery(
         loop {
             ticker.tick().await;
             let _ = send_socket
-                .send_to(&announce_bytes, format!("255.255.255.255:{DISCOVERY_UDP_PORT}"))
+                .send_to(
+                    &announce_bytes,
+                    format!("255.255.255.255:{DISCOVERY_UDP_PORT}"),
+                )
                 .await;
             let _ = send_socket
                 .send_to(&announce_bytes, format!("127.0.0.1:{DISCOVERY_UDP_PORT}"))
@@ -66,7 +69,6 @@ pub async fn start_udp_discovery(
         }
     });
 
-    // Receiver task: listen for peer manifests
     let mut buf = vec![0_u8; 8192];
     loop {
         match recv_socket.recv_from(&mut buf).await {
@@ -83,6 +85,53 @@ pub async fn start_udp_discovery(
                 eprintln!("\n[UDP DISCOVERY WARN] Recv error: {e}");
                 time::sleep(Duration::from_millis(250)).await;
             }
+        }
+    }
+}
+
+/// Periodically probes peers with a tiny task and prunes any node that fails to respond.
+pub async fn start_heartbeat_pruner(
+    peer_count: Arc<AtomicUsize>,
+    peers_list: Arc<Mutex<Vec<NodeManifest>>>,
+) {
+    let mut ticker = time::interval(Duration::from_secs(6));
+    loop {
+        ticker.tick().await;
+
+        let snapshot: Vec<NodeManifest> = peers_list
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        if snapshot.is_empty() {
+            continue;
+        }
+
+        let mut alive_ids = Vec::new();
+        for peer in &snapshot {
+            let probe = ComputeTask {
+                task_id: "heartbeat-ping".to_string(),
+                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
+            };
+            let check = time::timeout(
+                Duration::from_secs(2),
+                send_task_to_peer(&peer.addr, &probe),
+            )
+            .await;
+
+            if matches!(check, Ok(Ok(_))) {
+                alive_ids.push(peer.node_id.clone());
+            } else {
+                println!(
+                    "\n[PEER PRUNED] {} ({}) did not respond to heartbeat",
+                    peer.node_id, peer.addr
+                );
+            }
+        }
+
+        if let Ok(mut guard) = peers_list.lock() {
+            guard.retain(|p| alive_ids.contains(&p.node_id));
+            peer_count.store(guard.len(), Ordering::Relaxed);
         }
     }
 }
