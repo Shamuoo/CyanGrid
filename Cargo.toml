@@ -14,3 +14,4 @@ pollster = "0.4"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29"
 rayon = "1.10"
+bytemuck = "1"
