@@ -1,4 +1,4 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind, TaskResult};
+use crate::manifest::{ComputeTask, GpuCaps, NodeManifest, TaskKind};
 use crate::net::register_peer;
 use crate::worker::{pick_gpu_node, send_task_to_peer};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>TesseraOS / Quilter — Node & Cluster Control</title>
+  <title>CyanGrid — Node & Cluster Control</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
     h1 { margin: 0 0 6px; font-size: 1.5rem; color: #38bdf8; }
@@ -73,14 +73,17 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     input { background: #0f172a; color: #f8fafc; }
     button { background: #0284c7; color: #fff; border: none; cursor: pointer; font-weight: 600; }
     button:hover { background: #0369a1; }
+    button.secondary { background: #334155; }
+    button.secondary:hover { background: #475569; }
     .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
     .log { font-family: ui-monospace, monospace; font-size: 0.82rem; max-height: 240px; overflow-y: auto; background: #0f172a; padding: 10px; border-radius: 8px; }
     .log div { padding: 4px 0; border-bottom: 1px solid #1e293b; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; background: #065f46; color: #6ee7b7; }
+    footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid #1e293b; color: #64748b; font-size: 0.78rem; text-align: right; }
   </style>
 </head>
 <body>
-  <h1>Quilter / TesseraOS Cluster Console</h1>
+  <h1>CyanGrid Cluster Console</h1>
   <div class="sub" id="local-info">Loading local node...</div>
 
   <div class="grid">
@@ -90,7 +93,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         <input id="peer-addr" placeholder="e.g. 192.168.1.52:7421" />
         <button onclick="linkPeer()">Link Peer</button>
       </div>
-      <div class="sub" style="margin:0">Links a node over TCP even if mDNS/broadcast is blocked.</div>
+      <div class="sub" style="margin:0">Links a node over TCP even if broadcast discovery is blocked.</div>
     </div>
 
     <div class="card">
@@ -101,7 +104,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       </div>
       <div class="row">
         <button onclick="runGpu()">Run GPU Compute (wgpu)</button>
-        <button onclick="refresh()">Refresh Now</button>
+        <button class="secondary" onclick="clearPeers()">Clear Peers</button>
+        <button class="secondary" onclick="refresh()">Refresh</button>
       </div>
     </div>
   </div>
@@ -120,6 +124,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <h2>Cluster Event & Job Log</h2>
     <div class="log" id="logs"></div>
   </div>
+
+  <footer>Designed by Cyan Tech</footer>
 
   <script>
     async function refresh() {
@@ -146,8 +152,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       const addr = document.getElementById('peer-addr').value.trim();
       if (!addr) return;
       const r = await fetch('/api/link', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({addr}) });
-      const txt = await r.text();
-      alert(txt);
+      alert(await r.text());
       refresh();
     }
 
@@ -160,6 +165,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
     async function runGpu() {
       const r = await fetch('/api/run-gpu', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({count:262144, scale:3, bias:1}) });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function clearPeers() {
+      const r = await fetch('/api/clear-peers', { method: 'POST' });
       alert(await r.text());
       refresh();
     }
@@ -243,38 +254,36 @@ pub async fn start_web_server(
                     .unwrap_or_else(|_| "{}".to_string());
                     ("200 OK", "application/json", payload)
                 }
-                ("POST", "/api/link") => {
-                    match serde_json::from_str::<LinkRequest>(&body_str) {
-                        Ok(req) => {
-                            let ping_task = ComputeTask {
-                                task_id: "link-probe".to_string(),
-                                kind: TaskKind::SumSquaresRange { start: 0, end: 10 },
-                            };
-                            match send_task_to_peer(&req.addr, &ping_task).await {
-                                Ok(res) => {
-                                    let linked = NodeManifest {
-                                        node_id: format!("peer-{}", req.addr),
-                                        addr: req.addr.clone(),
-                                        arch: "linked".to_string(),
-                                        cpu_cores: 0,
-                                        ram_free_mb: 0,
-                                        gpu: crate::manifest::GpuCaps {
-                                            present: false,
-                                            name: "Unknown".to_string(),
-                                            backend: "Linked".to_string(),
-                                        },
-                                    };
-                                    register_peer(linked, &peers, &pcount);
-                                    let msg = format!("Linked {} (probe {} ms)", req.addr, res.duration_ms);
-                                    push_log(&logs_ref, msg.clone());
-                                    ("200 OK", "text/plain", msg)
-                                }
-                                Err(e) => ("400 Bad Request", "text/plain", format!("Link failed: {e}")),
+                ("POST", "/api/link") => match serde_json::from_str::<LinkRequest>(&body_str) {
+                    Ok(req) => {
+                        let ping_task = ComputeTask {
+                            task_id: "link-probe".to_string(),
+                            kind: TaskKind::SumSquaresRange { start: 0, end: 10 },
+                        };
+                        match send_task_to_peer(&req.addr, &ping_task).await {
+                            Ok(res) => {
+                                let linked = NodeManifest {
+                                    node_id: format!("peer-{}", req.addr),
+                                    addr: req.addr.clone(),
+                                    arch: "linked".to_string(),
+                                    cpu_cores: 0,
+                                    ram_free_mb: 0,
+                                    gpu: GpuCaps {
+                                        present: false,
+                                        name: "Unknown".to_string(),
+                                        backend: "Linked".to_string(),
+                                    },
+                                };
+                                register_peer(linked, &peers, &pcount);
+                                let msg = format!("Linked {} (probe {} ms)", req.addr, res.duration_ms);
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
                             }
+                            Err(e) => ("400 Bad Request", "text/plain", format!("Link failed: {e}")),
                         }
-                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     }
-                }
+                    Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                },
                 ("POST", "/api/run-cpu") => {
                     let end = serde_json::from_str::<CpuJobRequest>(&body_str)
                         .ok()
@@ -338,8 +347,21 @@ pub async fn start_web_server(
                             push_log(&logs_ref, summary.clone());
                             ("200 OK", "text/plain", summary)
                         }
-                        Err(e) => ("500 Internal Server Error", "text/plain", format!("GPU job failed: {e}")),
+                        Err(e) => (
+                            "500 Internal Server Error",
+                            "text/plain",
+                            format!("GPU job failed: {e}"),
+                        ),
                     }
+                }
+                ("POST", "/api/clear-peers") => {
+                    if let Ok(mut g) = peers.lock() {
+                        g.clear();
+                    }
+                    pcount.store(0, Ordering::Relaxed);
+                    let msg = "Cleared connected peers list".to_string();
+                    push_log(&logs_ref, msg.clone());
+                    ("200 OK", "text/plain", msg)
                 }
                 _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
             };
