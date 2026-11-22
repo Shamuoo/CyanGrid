@@ -193,9 +193,8 @@ async fn main() {
     let discovery_peers = Arc::clone(&peer_count);
     let discovery_list = Arc::clone(&peers_list);
 
-    let result = tokio::task::spawn_blocking(move || {
-        net::start_discovery(&discovery_manifest, discovery_peers, discovery_list)
-    })
+let _ = tokio::signal::ctrl_c().await;
+    println!("\n[SHUTDOWN] Stopping Quilter node...");
     .await;
 
     match result {
