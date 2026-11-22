@@ -21,6 +21,8 @@ pub struct NodeManifest {
 pub enum TaskKind {
     /// Sums `i * i` for `i` in `start..end` across local CPU cores
     SumSquaresRange { start: u64, end: u64 },
+    /// Runs a `wgpu` compute shader over `count` elements: `out[i] = i * scale + bias`
+    GpuScaleAdd { count: u32, scale: u32, bias: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
