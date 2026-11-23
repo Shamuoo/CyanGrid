@@ -1,6 +1,6 @@
 use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
 use crate::net::register_peer;
-use crate::settings::{load_settings, save_settings, CyanGridSettings};
+use crate::settings::{load_settings, mount_mergerfs_pool, save_settings, CyanGridSettings, DiskAssignment};
 use crate::worker::{empty_gpu_placeholder, pick_gpu_node, send_task_to_peer};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -35,6 +35,15 @@ struct GpuJobRequest {
     scale: Option<u32>,
     bias: Option<u32>,
     gpu_index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct PoolUpdateRequest {
+    pool_mount_path: Option<String>,
+    cache_mount_path: Option<String>,
+    merge_policy: Option<String>,
+    disks: Option<Vec<DiskAssignment>>,
+    mount_now: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -129,8 +138,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
     th { color: #94a3b8; font-weight: 600; }
-    input, button, label { padding: 8px 10px; border-radius: 6px; font-size: 0.9rem; }
-    input[type="number"], input[type="text"] { background: #0f172a; color: #f8fafc; border: 1px solid #475569; }
+    input, select, button, label { padding: 8px 10px; border-radius: 6px; font-size: 0.9rem; }
+    input[type="number"], input[type="text"], select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; }
     button { background: #0284c7; color: #fff; border: none; cursor: pointer; font-weight: 600; }
     button:hover { background: #0369a1; }
     button.secondary { background: #334155; }
@@ -207,6 +216,35 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   </div>
 
   <div class="card" style="margin-bottom: 20px;">
+    <h2>Cluster Disk Pool (Unraid Roles + mergerfs)</h2>
+    <div class="row">
+      <input id="pool-mount" type="text" value="/mnt/cyangrid/pool" style="width:180px" placeholder="Pool mount" />
+      <input id="cache-mount" type="text" value="/mnt/cyangrid/cache" style="width:180px" placeholder="Cache mount" />
+      <select id="merge-policy">
+        <option value="mfs">Most Free Space (mfs)</option>
+        <option value="epmfs">Existing Path MFS (epmfs)</option>
+        <option value="ff">First Found (ff)</option>
+      </select>
+    </div>
+    <div class="row">
+      <input id="disk-path" type="text" placeholder="/mnt/disks/disk1" style="width:180px" />
+      <select id="disk-role">
+        <option value="pool">Pool Disk</option>
+        <option value="cache">Cache Disk</option>
+        <option value="ignore">Ignore</option>
+      </select>
+      <button class="secondary" onclick="addDiskRow()">Add Disk</button>
+      <button onclick="applyPool(true)">Save & Mount mergerfs</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Mount Path</th><th>Role</th><th>Action</th></tr>
+      </thead>
+      <tbody id="disks-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card" style="margin-bottom: 20px;">
     <h2>Connected Nodes (<span id="peer-count">0</span> peers)</h2>
     <table>
       <thead>
@@ -233,6 +271,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
   <script>
     let settingsLoadedOnce = false;
+    let diskRows = [];
 
     function fmtMb(mb) {
       if (mb >= 1024 * 1024) return (mb / (1024 * 1024)).toFixed(2) + ' TB';
@@ -245,6 +284,47 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         return node.gpus.map(g => `${g.name} [${g.backend}]`).join(', ');
       }
       return `${node.gpu.name} (${node.gpu.backend})`;
+    }
+
+    function renderDisks() {
+      const tb = document.getElementById('disks-body');
+      tb.innerHTML = '';
+      diskRows.forEach((d, idx) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${d.mount_path}</td><td>${d.role}</td><td><button class="secondary" onclick="removeDisk(${idx})">Remove</button></td>`;
+        tb.appendChild(tr);
+      });
+    }
+
+    function addDiskRow() {
+      const p = document.getElementById('disk-path').value.trim();
+      const r = document.getElementById('disk-role').value;
+      if (!p) return;
+      diskRows.push({ mount_path: p, role: r });
+      document.getElementById('disk-path').value = '';
+      renderDisks();
+    }
+
+    function removeDisk(idx) {
+      diskRows.splice(idx, 1);
+      renderDisks();
+    }
+
+    async function applyPool(mountNow) {
+      const payload = {
+        pool_mount_path: document.getElementById('pool-mount').value.trim(),
+        cache_mount_path: document.getElementById('cache-mount').value.trim(),
+        merge_policy: document.getElementById('merge-policy').value,
+        disks: diskRows,
+        mount_now: mountNow
+      };
+      const r = await fetch('/api/pool', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      alert(await r.text());
+      refresh();
     }
 
     async function refresh() {
@@ -268,6 +348,11 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         document.getElementById('cfg-rust').checked = data.settings.auto_install_rust;
         document.getElementById('cfg-hotkey').value = data.settings.hotkey_combo;
         document.getElementById('cpu-end').value = data.settings.default_cpu_end;
+        document.getElementById('pool-mount').value = data.settings.pool_mount_path;
+        document.getElementById('cache-mount').value = data.settings.cache_mount_path;
+        document.getElementById('merge-policy').value = data.settings.merge_policy;
+        diskRows = Array.isArray(data.settings.disks) ? data.settings.disks : [];
+        renderDisks();
         settingsLoadedOnce = true;
       }
 
@@ -425,6 +510,45 @@ pub async fn start_web_server(
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     }
                 }
+                ("POST", "/api/pool") => match serde_json::from_str::<PoolUpdateRequest>(&body_str) {
+                    Ok(req) => {
+                        let mut cfg = load_settings();
+                        if let Some(p) = req.pool_mount_path {
+                            cfg.pool_mount_path = p;
+                        }
+                        if let Some(c) = req.cache_mount_path {
+                            cfg.cache_mount_path = c;
+                        }
+                        if let Some(mp) = req.merge_policy {
+                            cfg.merge_policy = mp;
+                        }
+                        if let Some(d) = req.disks {
+                            cfg.disks = d;
+                        }
+                        let clean = cfg.normalized();
+                        if let Err(e) = save_settings(&clean) {
+                            return ("500 Internal Server Error", "text/plain", e);
+                        }
+
+                        if req.mount_now.unwrap_or(true) {
+                            match mount_mergerfs_pool(&clean) {
+                                Ok(msg) => {
+                                    push_log(&logs_ref, msg.clone());
+                                    ("200 OK", "text/plain", msg)
+                                }
+                                Err(err) => {
+                                    push_log(&logs_ref, format!("Pool warning: {err}"));
+                                    ("400 Bad Request", "text/plain", err)
+                                }
+                            }
+                        } else {
+                            let msg = "Saved Unraid-style disk assignments".to_string();
+                            push_log(&logs_ref, msg.clone());
+                            ("200 OK", "text/plain", msg)
+                        }
+                    }
+                    Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                },
                 ("GET", "/api/status") => {
                     let settings = load_settings();
                     let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
