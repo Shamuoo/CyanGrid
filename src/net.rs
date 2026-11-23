@@ -1,5 +1,6 @@
 use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
 use crate::worker::{empty_gpu_placeholder, send_task_to_peer};
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -223,6 +224,170 @@ pub async fn start_heartbeat_pruner(
         if let Ok(mut guard) = peers_list.lock() {
             guard.retain(|p| alive_ids.contains(&p.node_id));
             peer_count.store(guard.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EthernetLinkInfo {
+    pub iface: String,
+    pub operstate: String,
+    pub carrier_up: bool,
+}
+
+pub fn list_active_ethernet_interfaces() -> Vec<EthernetLinkInfo> {
+    let mut links = Vec::new();
+    let entries = match fs::read_dir("/sys/class/net") {
+        Ok(e) => e,
+        Err(_) => return links,
+    };
+
+    for entry in entries.flatten() {
+        let iface = entry.file_name().to_string_lossy().to_string();
+        if iface == "lo"
+            || iface.starts_with("docker")
+            || iface.starts_with("veth")
+            || iface.starts_with("br-")
+        {
+            continue;
+        }
+        let is_wired = entry.path().join("device").exists()
+            || iface.starts_with("en")
+            || iface.starts_with("eth");
+        if !is_wired {
+            continue;
+        }
+
+        let operstate = fs::read_to_string(entry.path().join("operstate"))
+            .unwrap_or_else(|_| "unknown".to_string())
+            .trim()
+            .to_string();
+        let carrier_up = fs::read_to_string(entry.path().join("carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+
+        if carrier_up {
+            links.push(EthernetLinkInfo {
+                iface,
+                operstate,
+                carrier_up,
+            });
+        }
+    }
+
+    links
+}
+
+pub async fn start_direct_ethernet_pairing(
+    local_manifest: NodeManifest,
+    peer_count: Arc<AtomicUsize>,
+    peers_list: Arc<Mutex<Vec<NodeManifest>>>,
+) {
+    let mut ticker = time::interval(Duration::from_secs(4));
+    let ports: [u16; 4] = [7421, 7422, 7424, 7425];
+
+    loop {
+        ticker.tick().await;
+
+        let active_eth = list_active_ethernet_interfaces();
+        if active_eth.is_empty() {
+            continue;
+        }
+
+        let local_ip_str = local_manifest.addr.split(':').next().unwrap_or("127.0.0.1");
+        let parsed_local_ip: Option<Ipv4Addr> =
+            local_ip_str.parse::<IpAddr>().ok().and_then(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+
+        let mut candidates: Vec<Ipv4Addr> = Vec::new();
+        if let Some(ip) = parsed_local_ip {
+            let [a, b, c, _] = ip.octets();
+            for host in 1..=254_u8 {
+                let cand = Ipv4Addr::new(a, b, c, host);
+                if cand != ip {
+                    candidates.push(cand);
+                }
+            }
+        }
+        for host in 1..=32_u8 {
+            let ll = Ipv4Addr::new(169, 254, 1, host);
+            if Some(ll) != parsed_local_ip {
+                candidates.push(ll);
+            }
+        }
+
+        for batch in candidates.chunks(32) {
+            let mut futs = Vec::new();
+            for &ip in batch {
+                for &port in &ports {
+                    let target = format!("{ip}:{port}");
+                    if target == local_manifest.addr {
+                        continue;
+                    }
+                    let already_known = peers_list
+                        .lock()
+                        .map(|g| g.iter().any(|p| p.addr == target))
+                        .unwrap_or(false);
+                    if already_known {
+                        continue;
+                    }
+
+                    let peers_ref = Arc::clone(&peers_list);
+                    let count_ref = Arc::clone(&peer_count);
+                    let ifaces_label: String = active_eth
+                        .iter()
+                        .map(|l| l.iface.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+
+                    futs.push(tokio::spawn(async move {
+                        let conn = time::timeout(
+                            Duration::from_millis(140),
+                            TcpStream::connect(&target),
+                        )
+                        .await;
+                        if let Ok(Ok(stream)) = conn {
+                            drop(stream);
+                            let ping = ComputeTask {
+                                task_id: "eth-autopair".to_string(),
+                                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
+                            };
+                            if time::timeout(
+                                Duration::from_millis(500),
+                                send_task_to_peer(&target, &ping),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                println!(
+                                    "\n[ETH AUTO-PAIR] Paired with {} over [{}]",
+                                    target, ifaces_label
+                                );
+                                let gpu = empty_gpu_placeholder();
+                                register_peer(
+                                    NodeManifest {
+                                        node_id: format!("eth-{target}"),
+                                        addr: target.clone(),
+                                        arch: "eth-direct".to_string(),
+                                        cpu_cores: 0,
+                                        ram_free_mb: 0,
+                                        storage_free_mb: 0,
+                                        gpu: gpu.clone(),
+                                        gpus: vec![gpu],
+                                    },
+                                    &peers_ref,
+                                    &count_ref,
+                                );
+                            }
+                        }
+                    }));
+                }
+            }
+            for f in futs {
+                let _ = f.await;
+            }
         }
     }
 }
