@@ -1,5 +1,6 @@
 use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
 use crate::net::register_peer;
+use crate::settings::{load_settings, save_settings, CyanGridSettings};
 use crate::worker::{empty_gpu_placeholder, pick_gpu_node, send_task_to_peer};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -40,8 +41,11 @@ struct GpuJobRequest {
 struct ClusterTotals {
     total_nodes: usize,
     total_cpu_cores: usize,
+    budget_cpu_threads: usize,
     total_ram_free_mb: u64,
+    budget_ram_mb: u64,
     total_storage_free_mb: u64,
+    budget_storage_mb: u64,
     total_gpus: usize,
 }
 
@@ -50,6 +54,7 @@ struct StatusResponse<'a> {
     local: &'a NodeManifest,
     peers: Vec<NodeManifest>,
     totals: ClusterTotals,
+    settings: CyanGridSettings,
     logs: Vec<JobLogEntry>,
 }
 
@@ -64,7 +69,11 @@ fn count_active_gpus(node: &NodeManifest) -> usize {
     }
 }
 
-fn compute_totals(local: &NodeManifest, peers: &[NodeManifest]) -> ClusterTotals {
+fn compute_totals(
+    local: &NodeManifest,
+    peers: &[NodeManifest],
+    settings: &CyanGridSettings,
+) -> ClusterTotals {
     let mut cores = local.cpu_cores;
     let mut ram = local.ram_free_mb;
     let mut storage = local.storage_free_mb;
@@ -80,8 +89,11 @@ fn compute_totals(local: &NodeManifest, peers: &[NodeManifest]) -> ClusterTotals
     ClusterTotals {
         total_nodes: 1 + peers.len(),
         total_cpu_cores: cores,
+        budget_cpu_threads: settings.allowed_cpu_threads(cores),
         total_ram_free_mb: ram,
+        budget_ram_mb: settings.allowed_ram_mb(ram),
         total_storage_free_mb: storage,
+        budget_storage_mb: settings.allowed_storage_mb(storage),
         total_gpus: gpus,
     }
 }
@@ -108,21 +120,22 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
     h1 { margin: 0 0 6px; font-size: 1.5rem; color: #38bdf8; }
     .sub { color: #94a3b8; margin-bottom: 20px; font-size: 0.9rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 20px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
     .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: #f8fafc; }
     .stat-label { font-size: 0.78rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
-    .stat-val { font-size: 1.4rem; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+    .stat-val { font-size: 1.35rem; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+    .stat-sub { font-size: 0.78rem; color: #94a3b8; margin-top: 2px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
     th { color: #94a3b8; font-weight: 600; }
-    input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; font-size: 0.9rem; }
-    input { background: #0f172a; color: #f8fafc; }
+    input, button, label { padding: 8px 10px; border-radius: 6px; font-size: 0.9rem; }
+    input[type="number"], input[type="text"] { background: #0f172a; color: #f8fafc; border: 1px solid #475569; }
     button { background: #0284c7; color: #fff; border: none; cursor: pointer; font-weight: 600; }
     button:hover { background: #0369a1; }
     button.secondary { background: #334155; }
     button.secondary:hover { background: #475569; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
     .log { font-family: ui-monospace, monospace; font-size: 0.82rem; max-height: 240px; overflow-y: auto; background: #0f172a; padding: 10px; border-radius: 8px; }
     .log div { padding: 4px 0; border-bottom: 1px solid #1e293b; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; background: #065f46; color: #6ee7b7; }
@@ -137,18 +150,22 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <div class="card">
       <div class="stat-label">Combined CPU Cores</div>
       <div class="stat-val" id="tot-cores">0</div>
+      <div class="stat-sub" id="budget-cores">Budget: 0 threads</div>
     </div>
     <div class="card">
       <div class="stat-label">Combined Free RAM</div>
       <div class="stat-val" id="tot-ram">0 MB</div>
+      <div class="stat-sub" id="budget-ram">Budget: 0 MB</div>
     </div>
     <div class="card">
       <div class="stat-label">Combined Free Storage</div>
       <div class="stat-val" id="tot-storage">0 MB</div>
+      <div class="stat-sub" id="budget-storage">Budget: 0 MB</div>
     </div>
     <div class="card">
       <div class="stat-label">Active GPUs / Nodes</div>
       <div class="stat-val" id="tot-gpus-nodes">0 / 1</div>
+      <div class="stat-sub" id="hotkey-hint">Boot hotkey: Ctrl+Alt+S (or F2)</div>
     </div>
   </div>
 
@@ -172,6 +189,19 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         <button onclick="runGpu()">Run Multi-GPU Compute</button>
         <button class="secondary" onclick="scanNow()">Scan Network</button>
         <button class="secondary" onclick="clearPeers()">Clear Peers</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>System Resource & Boot Settings</h2>
+      <div class="row">
+        <label>Resource Cap %:</label>
+        <input id="cfg-cap" type="number" min="10" max="95" value="90" style="width:76px" />
+        <label><input id="cfg-rust" type="checkbox" checked /> Auto Rust</label>
+      </div>
+      <div class="row">
+        <input id="cfg-hotkey" type="text" value="Ctrl+Alt+S (or F2)" style="width:170px" />
+        <button onclick="saveSettings()">Save Settings</button>
       </div>
     </div>
   </div>
@@ -202,6 +232,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <footer>Designed by Cyan Tech</footer>
 
   <script>
+    let settingsLoadedOnce = false;
+
     function fmtMb(mb) {
       if (mb >= 1024 * 1024) return (mb / (1024 * 1024)).toFixed(2) + ' TB';
       if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
@@ -223,9 +255,21 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         `<span class="badge">ONLINE</span> <b>${loc.node_id}</b> (${loc.addr}) • ${loc.arch} • ${loc.cpu_cores} cores • ${fmtMb(loc.ram_free_mb)} free RAM • ${fmtMb(loc.storage_free_mb)} free storage • GPUs: ${fmtGpus(loc)}`;
 
       document.getElementById('tot-cores').textContent = data.totals.total_cpu_cores;
+      document.getElementById('budget-cores').textContent = `Budget (${data.settings.resource_cap_pct}%): ${data.totals.budget_cpu_threads} threads`;
       document.getElementById('tot-ram').textContent = fmtMb(data.totals.total_ram_free_mb);
+      document.getElementById('budget-ram').textContent = `Budget: ${fmtMb(data.totals.budget_ram_mb)}`;
       document.getElementById('tot-storage').textContent = fmtMb(data.totals.total_storage_free_mb);
+      document.getElementById('budget-storage').textContent = `Budget: ${fmtMb(data.totals.budget_storage_mb)}`;
       document.getElementById('tot-gpus-nodes').textContent = `${data.totals.total_gpus} / ${data.totals.total_nodes}`;
+      document.getElementById('hotkey-hint').textContent = `Boot hotkey: ${data.settings.hotkey_combo}`;
+
+      if (!settingsLoadedOnce) {
+        document.getElementById('cfg-cap').value = data.settings.resource_cap_pct;
+        document.getElementById('cfg-rust').checked = data.settings.auto_install_rust;
+        document.getElementById('cfg-hotkey').value = data.settings.hotkey_combo;
+        document.getElementById('cpu-end').value = data.settings.default_cpu_end;
+        settingsLoadedOnce = true;
+      }
 
       document.getElementById('peer-count').textContent = data.peers.length;
       const tbody = document.getElementById('peers-body');
@@ -238,6 +282,22 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
       const logsDiv = document.getElementById('logs');
       logsDiv.innerHTML = data.logs.map(l => `<div>[${l.timestamp}] ${l.summary}</div>`).join('');
+    }
+
+    async function saveSettings() {
+      const current = await (await fetch('/api/settings')).json();
+      current.resource_cap_pct = Number(document.getElementById('cfg-cap').value || 90);
+      current.auto_install_rust = document.getElementById('cfg-rust').checked;
+      current.hotkey_combo = document.getElementById('cfg-hotkey').value.trim() || 'Ctrl+Alt+S (or F2)';
+      current.default_cpu_end = Number(document.getElementById('cpu-end').value || 10000000);
+      const r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(current)
+      });
+      alert(await r.text());
+      settingsLoadedOnce = false;
+      refresh();
     }
 
     async function linkPeer() {
@@ -341,14 +401,40 @@ pub async fn start_web_server(
 
             let (status, content_type, resp_body) = match (method, path) {
                 ("GET", "/") => ("200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.to_string()),
+                ("GET", "/api/settings") => {
+                    let cfg = load_settings();
+                    let payload = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
+                    ("200 OK", "application/json", payload)
+                }
+                ("POST", "/api/settings") => {
+                    match serde_json::from_str::<CyanGridSettings>(&body_str) {
+                        Ok(incoming) => {
+                            let clean = incoming.normalized();
+                            match save_settings(&clean) {
+                                Ok(()) => {
+                                    let msg = format!(
+                                        "Saved settings (Resource Cap: {}%, Auto Rust: {})",
+                                        clean.resource_cap_pct, clean.auto_install_rust
+                                    );
+                                    push_log(&logs_ref, msg.clone());
+                                    ("200 OK", "text/plain", msg)
+                                }
+                                Err(e) => ("500 Internal Server Error", "text/plain", e),
+                            }
+                        }
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    }
+                }
                 ("GET", "/api/status") => {
+                    let settings = load_settings();
                     let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
-                    let totals = compute_totals(&local, &p_vec);
+                    let totals = compute_totals(&local, &p_vec, &settings);
                     let l_vec = logs_ref.lock().map(|g| g.clone()).unwrap_or_default();
                     let payload = serde_json::to_string(&StatusResponse {
                         local: &local,
                         peers: p_vec,
                         totals,
+                        settings,
                         logs: l_vec,
                     })
                     .unwrap_or_else(|_| "{}".to_string());
@@ -476,7 +562,7 @@ pub async fn start_web_server(
                     let end = serde_json::from_str::<CpuJobRequest>(&body_str)
                         .ok()
                         .and_then(|r| r.end)
-                        .unwrap_or(10_000_000)
+                        .unwrap_or_else(|| load_settings().default_cpu_end)
                         .max(1);
 
                     let p_vec = peers.lock().map(|g| g.clone()).unwrap_or_default();
