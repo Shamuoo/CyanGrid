@@ -78,9 +78,10 @@ pub fn probe_gpu() -> GpuCaps {
 }
 
 fn probe_free_storage_mb() -> u64 {
-    let disks = Disks::new_with_refreshed_list().unwrap_or_else(|_| Disks::new());
+    let disks = Disks::new_with_refreshed_list()
+        .or_else(|_| Disks::new())
+        .unwrap_or_default();
     let bytes: u64 = disks
-        .list()
         .iter()
         .filter(|d| d.total_space() > 0)
         .map(|d| d.available_space())
