@@ -1,1 +1,14 @@
+[Unit]
+Description=CyanGrid Boot Hotkey Settings Watcher
+After=multi-user.target
 
+[Service]
+Type=simple
+ExecStart=/bin/bash -c 'while true; do read -rsn1 -t 1 key || true; if [[ "$key" == $'\''\x13'\'' ]]; then /usr/local/bin/cyangrid-settings; fi; done'
+Restart=always
+StandardInput=tty-force
+StandardOutput=tty
+TTYPath=/dev/tty1
+
+[Install]
+WantedBy=multi-user.target
