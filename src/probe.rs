@@ -78,7 +78,7 @@ pub fn probe_gpu() -> GpuCaps {
 }
 
 fn probe_free_storage_mb() -> u64 {
-    let disks = Disks::new_with_refreshed_list();
+    let disks = Disks::new_with_refreshed_list().unwrap_or_else(|_| Disks::new());
     let bytes: u64 = disks
         .list()
         .iter()
@@ -89,7 +89,8 @@ fn probe_free_storage_mb() -> u64 {
 }
 
 pub fn collect_manifest(port: u16) -> NodeManifest {
-    let mut sys = System::new_all().unwrap_or_else(|_| System::new());
+    let mut sys = System::new_all()
+        .unwrap_or_else(|_| System::new().expect("Failed to initialize sysinfo System"));
     sys.refresh_all();
     let ip = detect_local_ip();
     let gpus = probe_gpus();
