@@ -195,16 +195,21 @@ async fn run_cluster_demo(
 async fn main() {
     let cfg = parse_args();
     let app_settings = settings::load_settings();
+
+    if cfg.install_rust
+        || (app_settings.auto_install_rust
+            && Command::new("cargo").arg("--version").output().is_err())
+    {
+        ensure_rust_toolchain(cfg.install_rust);
+        if cfg.install_rust {
+            return;
+        }
+    }
+
     if !app_settings.disks.is_empty() {
         match settings::mount_mergerfs_pool(&app_settings) {
             Ok(msg) => println!("[POOL] {msg}"),
             Err(err) => eprintln!("[POOL WARN] {err}"),
-        }
-    }
-    if cfg.install_rust || (app_settings.auto_install_rust && Command::new("cargo").arg("--version").output().is_err()) {
-        ensure_rust_toolchain(cfg.install_rust);
-        if cfg.install_rust {
-            return;
         }
     }
 
@@ -295,6 +300,13 @@ async fn main() {
     let scan_list = Arc::clone(&peers_list);
     tokio::spawn(async move {
         net::start_subnet_scanner(scan_manifest, scan_peers, scan_list).await;
+    });
+
+    let eth_manifest = local_manifest.clone();
+    let eth_peers = Arc::clone(&peer_count);
+    let eth_list = Arc::clone(&peers_list);
+    tokio::spawn(async move {
+        net::start_direct_ethernet_pairing(eth_manifest, eth_peers, eth_list).await;
     });
 
     let prune_peers = Arc::clone(&peer_count);
