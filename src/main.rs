@@ -195,7 +195,12 @@ async fn run_cluster_demo(
 async fn main() {
     let cfg = parse_args();
     let app_settings = settings::load_settings();
-
+    if !app_settings.disks.is_empty() {
+        match settings::mount_mergerfs_pool(&app_settings) {
+            Ok(msg) => println!("[POOL] {msg}"),
+            Err(err) => eprintln!("[POOL WARN] {err}"),
+        }
+    }
     if cfg.install_rust || (app_settings.auto_install_rust && Command::new("cargo").arg("--version").output().is_err()) {
         ensure_rust_toolchain(cfg.install_rust);
         if cfg.install_rust {
