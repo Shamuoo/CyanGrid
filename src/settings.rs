@@ -1,8 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 pub const DEFAULT_CONFIG_FILE: &str = "cyangrid-config.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskAssignment {
+    pub mount_path: String,
+    pub role: String, // "pool", "cache", or "ignore"
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CyanGridSettings {
@@ -12,6 +19,10 @@ pub struct CyanGridSettings {
     pub default_cpu_end: u64,
     pub auto_install_rust: bool,
     pub hotkey_combo: String,
+    pub pool_mount_path: String,
+    pub cache_mount_path: String,
+    pub merge_policy: String,
+    pub disks: Vec<DiskAssignment>,
 }
 
 impl Default for CyanGridSettings {
@@ -23,6 +34,10 @@ impl Default for CyanGridSettings {
             default_cpu_end: 10_000_000,
             auto_install_rust: true,
             hotkey_combo: "Ctrl+Alt+S (or F2)".to_string(),
+            pool_mount_path: "/mnt/cyangrid/pool".to_string(),
+            cache_mount_path: "/mnt/cyangrid/cache".to_string(),
+            merge_policy: "mfs".to_string(),
+            disks: Vec::new(),
         }
     }
 }
@@ -45,6 +60,21 @@ impl CyanGridSettings {
         }
         if self.hotkey_combo.trim().is_empty() {
             self.hotkey_combo = "Ctrl+Alt+S (or F2)".to_string();
+        }
+        if self.pool_mount_path.trim().is_empty() {
+            self.pool_mount_path = "/mnt/cyangrid/pool".to_string();
+        }
+        if self.cache_mount_path.trim().is_empty() {
+            self.cache_mount_path = "/mnt/cyangrid/cache".to_string();
+        }
+        if self.merge_policy.trim().is_empty() {
+            self.merge_policy = "mfs".to_string();
+        }
+        for d in &mut self.disks {
+            match d.role.as_str() {
+                "pool" | "cache" | "ignore" => {}
+                _ => d.role = "ignore".to_string(),
+            }
         }
         self
     }
@@ -98,4 +128,48 @@ pub fn save_settings(settings: &CyanGridSettings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+/// Mounts all disks assigned role "pool" into `pool_mount_path` via `mergerfs`,
+/// and prepares `cache_mount_path` for fast/cache disks.
+pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String> {
+    let clean = settings.clone().normalized();
+    let pool_branches: Vec<String> = clean
+        .disks
+        .iter()
+        .filter(|d| d.role == "pool" && !d.mount_path.trim().is_empty())
+        .map(|d| d.mount_path.trim().to_string())
+        .collect();
+
+    if pool_branches.is_empty() {
+        return Err("No disks assigned to 'pool' role yet.".to_string());
+    }
+
+    for branch in &pool_branches {
+        let _ = fs::create_dir_all(branch);
+    }
+    let _ = fs::create_dir_all(&clean.pool_mount_path);
+    let _ = fs::create_dir_all(&clean.cache_mount_path);
+
+    let _ = Command::new("fusermount3")
+        .args(["-u", &clean.pool_mount_path])
+        .status();
+
+    let branches_arg = pool_branches.join(":");
+    let opts = format!("category.create={},allow_other", clean.merge_policy);
+
+    let output = Command::new("mergerfs")
+        .args(["-o", &opts, &branches_arg, &clean.pool_mount_path])
+        .output()
+        .map_err(|e| format!("Failed to execute mergerfs (install mergerfs + fuse3): {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("mergerfs mount failed: {}", stderr.trim()));
+    }
+
+    Ok(format!(
+        "Mounted mergerfs pool ({}) -> {} [policy={}]",
+        branches_arg, clean.pool_mount_path, clean.merge_policy
+    ))
 }
