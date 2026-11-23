@@ -5,8 +5,9 @@ mod settings;
 mod web;
 mod worker;
 
-use manifest::{ComputeTask, GpuCaps, NodeManifest, TaskKind};
+use manifest::{ComputeTask, NodeManifest, TaskKind};
 use probe::DEFAULT_TASK_PORT;
+use std::process::Command;
 use std::sync::{atomic::AtomicUsize, Arc, Mutex};
 use std::time::Duration;
 use tokio::time;
@@ -15,6 +16,7 @@ use web::DEFAULT_WEB_PORT;
 struct CliConfig {
     run_tests: bool,
     no_status: bool,
+    install_rust: bool,
     start_port: u16,
     web_port: u16,
     job_end: u64,
@@ -26,6 +28,7 @@ fn parse_args() -> CliConfig {
     let mut cfg = CliConfig {
         run_tests: false,
         no_status: false,
+        install_rust: false,
         start_port: DEFAULT_TASK_PORT,
         web_port: DEFAULT_WEB_PORT,
         job_end: 10_000_000,
@@ -37,6 +40,7 @@ fn parse_args() -> CliConfig {
         match args[i].as_str() {
             "--test-compute" => cfg.run_tests = true,
             "--no-status" => cfg.no_status = true,
+            "--install-rust" => cfg.install_rust = true,
             "--port" => {
                 if let Some(val) = args.get(i + 1) {
                     if let Ok(p) = val.parse::<u16>() {
@@ -73,6 +77,29 @@ fn parse_args() -> CliConfig {
     }
 
     cfg
+}
+
+fn ensure_rust_toolchain(force_install: bool) {
+    let has_cargo = Command::new("cargo").arg("--version").output().is_ok();
+    let has_rustc = Command::new("rustc").arg("--version").output().is_ok();
+
+    if has_cargo && has_rustc && !force_install {
+        return;
+    }
+
+    println!("[RUST INSTALLER] Checking/installing Rust toolchain via rustup...");
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y")
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            println!("[RUST INSTALLER] Rust installed. Ensure $HOME/.cargo/bin is in PATH.");
+        }
+        Ok(s) => eprintln!("[RUST INSTALLER] Installer exited with status: {s}"),
+        Err(e) => eprintln!("[RUST INSTALLER] Failed to run installer: {e}"),
+    }
 }
 
 async fn run_cluster_demo(
@@ -124,11 +151,12 @@ async fn run_cluster_demo(
     let gpu_target_addr = gpu_target.addr.clone();
     let gpu_handle = tokio::spawn(async move {
         let task = ComputeTask {
-            task_id: "gpu-scale-add-0".to_string(),
+            task_id: "gpu-multi-0".to_string(),
             kind: TaskKind::GpuScaleAdd {
                 count: 262_144,
                 scale: 3,
                 bias: 1,
+                gpu_index: None,
             },
         };
         worker::send_task_to_peer(&gpu_target_addr, &task)
@@ -166,8 +194,32 @@ async fn run_cluster_demo(
 #[tokio::main]
 async fn main() {
     let cfg = parse_args();
-    let _ = settings::load_settings();
-    let (listener, bound_port) = match worker::bind_task_listener(cfg.start_port).await {
+    let app_settings = settings::load_settings();
+
+    if cfg.install_rust || (app_settings.auto_install_rust && Command::new("cargo").arg("--version").output().is_err()) {
+        ensure_rust_toolchain(cfg.install_rust);
+        if cfg.install_rust {
+            return;
+        }
+    }
+
+    let start_port = if cfg.start_port == DEFAULT_TASK_PORT {
+        app_settings.task_port
+    } else {
+        cfg.start_port
+    };
+    let web_port = if cfg.web_port == DEFAULT_WEB_PORT {
+        app_settings.web_port
+    } else {
+        cfg.web_port
+    };
+    let job_end = if cfg.job_end == 10_000_000 {
+        app_settings.default_cpu_end
+    } else {
+        cfg.job_end
+    };
+
+    let (listener, bound_port) = match worker::bind_task_listener(start_port).await {
         Ok(pair) => pair,
         Err(err) => {
             eprintln!("[FATAL] {err}");
@@ -200,6 +252,7 @@ async fn main() {
         };
         if let Ok(res) = worker::send_task_to_peer(peer_addr, &probe_task).await {
             println!("[PEER LINKED] {peer_addr} (probe {} ms)", res.duration_ms);
+            let gpu = worker::empty_gpu_placeholder();
             net::register_peer(
                 NodeManifest {
                     node_id: format!("peer-{peer_addr}"),
@@ -207,11 +260,9 @@ async fn main() {
                     arch: "linked".to_string(),
                     cpu_cores: 0,
                     ram_free_mb: 0,
-                    gpu: GpuCaps {
-                        present: false,
-                        name: "Unknown".to_string(),
-                        backend: "Linked".to_string(),
-                    },
+                    storage_free_mb: 0,
+                    gpu: gpu.clone(),
+                    gpus: vec![gpu],
                 },
                 &peers_list,
                 &peer_count,
@@ -234,6 +285,13 @@ async fn main() {
         net::start_udp_discovery(udp_manifest, udp_peers, udp_list).await;
     });
 
+    let scan_manifest = local_manifest.clone();
+    let scan_peers = Arc::clone(&peer_count);
+    let scan_list = Arc::clone(&peers_list);
+    tokio::spawn(async move {
+        net::start_subnet_scanner(scan_manifest, scan_peers, scan_list).await;
+    });
+
     let prune_peers = Arc::clone(&peer_count);
     let prune_list = Arc::clone(&peers_list);
     tokio::spawn(async move {
@@ -243,14 +301,12 @@ async fn main() {
     let web_manifest = local_manifest.clone();
     let web_peers = Arc::clone(&peers_list);
     let web_pcount = Arc::clone(&peer_count);
-    let web_port = cfg.web_port;
     tokio::spawn(async move {
         web::start_web_server(web_port, web_manifest, web_peers, web_pcount).await;
     });
 
     let demo_manifest = local_manifest;
     let demo_peers = Arc::clone(&peers_list);
-    let job_end = cfg.job_end;
     tokio::spawn(async move {
         run_cluster_demo(&demo_manifest, demo_peers, job_end).await;
     });
