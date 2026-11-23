@@ -1,6 +1,7 @@
 mod manifest;
 mod net;
 mod probe;
+mod settings;
 mod web;
 mod worker;
 
@@ -165,7 +166,7 @@ async fn run_cluster_demo(
 #[tokio::main]
 async fn main() {
     let cfg = parse_args();
-
+    let _ = settings::load_settings();
     let (listener, bound_port) = match worker::bind_task_listener(cfg.start_port).await {
         Ok(pair) => pair,
         Err(err) => {
