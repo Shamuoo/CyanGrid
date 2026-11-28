@@ -58,19 +58,20 @@ elif [ "$TARGET_ARCH" = "arm64" ]; then
     cargo build --release --target "$RUST_TARGET"
   BIN_PATH="$REPO_DIR/target/$RUST_TARGET/release/cyangrid"
 else
-  # Vendor crates on the 64-bit host so the 32-bit container builds offline without libcurl panicking
-  VENDOR_DIR="$WORK_DIR/vendor"
-  mkdir -p "$VENDOR_DIR"
-  cargo vendor "$VENDOR_DIR" >/dev/null
-  docker run --rm --platform linux/386 --ulimit nofile=65536:65536 \
-    -v "$REPO_DIR:/src" -v "$VENDOR_DIR:/vendor:ro" -w /src \
+  # Cross-compile for i386 inside a native 64-bit Debian 12 (Bookworm) container
+  # to match Bookworm glibc without hitting 32-bit container syscall (ENOSYS) bugs
+  docker run --rm \
+    -v "$REPO_DIR:/src" -w /src \
     rust:1-bookworm \
-    cargo build --release --offline \
-      --config 'source.crates-io.replace-with="vendored-sources"' \
-      --config 'source.vendored-sources.directory="/vendor"' \
-      --target-dir /src/target-i386
-  rm -rf "$VENDOR_DIR"
-  BIN_PATH="$REPO_DIR/target-i386/release/cyangrid"
+    bash -lc '
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends gcc-i686-linux-gnu
+      rustup target add i686-unknown-linux-gnu
+      CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=i686-linux-gnu-gcc \
+        cargo build --release --target i686-unknown-linux-gnu --target-dir /src/target-i386
+    '
+  BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
 fi
 
 if [ "$TARGET_ARCH" = "arm64" ]; then
