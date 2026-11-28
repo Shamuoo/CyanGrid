@@ -34,12 +34,12 @@ jobs:
             extra_pkgs: ""
           - arch: arm64
             edition: node
-            grub_pkgs: "grub-efi-arm64-bin"
-            extra_pkgs: "gcc-aarch64-linux-gnu qemu-user-static binfmt-support"
+            grub_pkgs: "grub-common"
+            extra_pkgs: "gcc-aarch64-linux-gnu qemu-user qemu-user-binfmt"
           - arch: arm64
             edition: terminal
-            grub_pkgs: "grub-efi-arm64-bin"
-            extra_pkgs: "gcc-aarch64-linux-gnu qemu-user-static binfmt-support"
+            grub_pkgs: "grub-common"
+            extra_pkgs: "gcc-aarch64-linux-gnu qemu-user qemu-user-binfmt"
 
     steps:
       - name: Checkout repository
@@ -53,12 +53,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config debootstrap squashfs-tools xorriso mtools \
-            ${{ matrix.grub_pkgs }} ${{ matrix.extra_pkgs }}
+            ${{ matrix.grub_pkgs }}${{ matrix.extra_pkgs }}
 
       - name: Build bootable cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
         run: |
           chmod +x build-iso.sh
-          ./build-iso.sh ${{ matrix.arch }} ${{ matrix.edition }}
+          ./build-iso.sh ${{ matrix.arch }}${{ matrix.edition }}
 
       - name: Upload cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
         uses: actions/upload-artifact@v4
@@ -87,9 +87,9 @@ jobs:
           else
             VER="${LATEST_TAG#v}"
             IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
-            if echo "$COMMIT_MSG" | grep -qi '\[major\]'; then
+            if echo "$COMMIT_MSG" | grep -qi '[major]'; then
               MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
-            elif echo "$COMMIT_MSG" | grep -qi '\[minor\]'; then
+            elif echo "$COMMIT_MSG" | grep -qi '[minor]'; then
               MINOR=$((MINOR + 1)); PATCH=0
             else
               PATCH=$((PATCH + 1))
