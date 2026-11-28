@@ -13,6 +13,12 @@ pub struct DiskAssignment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CyanGridSettings {
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub node_role: String, // "node" (headless) or "terminal" (desktop)
+    #[serde(default)]
+    pub cluster_token: String,
     pub resource_cap_pct: u8,
     pub task_port: u16,
     pub web_port: u16,
@@ -28,6 +34,9 @@ pub struct CyanGridSettings {
 impl Default for CyanGridSettings {
     fn default() -> Self {
         Self {
+            node_name: String::new(),
+            node_role: "node".to_string(),
+            cluster_token: String::new(),
             resource_cap_pct: 90,
             task_port: 7421,
             web_port: 7422,
@@ -44,6 +53,9 @@ impl Default for CyanGridSettings {
 
 impl CyanGridSettings {
     pub fn normalized(mut self) -> Self {
+        if self.node_role != "node" && self.node_role != "terminal" {
+            self.node_role = "node".to_string();
+        }
         if self.resource_cap_pct < 10 {
             self.resource_cap_pct = 10;
         } else if self.resource_cap_pct > 95 {
@@ -130,8 +142,6 @@ pub fn save_settings(settings: &CyanGridSettings) -> Result<(), String> {
     fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
-/// Mounts all disks assigned role "pool" into `pool_mount_path` via `mergerfs`,
-/// and prepares `cache_mount_path` for fast/cache disks.
 pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String> {
     let clean = settings.clone().normalized();
     let pool_branches: Vec<String> = clean
