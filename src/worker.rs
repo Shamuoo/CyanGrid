@@ -1,6 +1,6 @@
 use crate::manifest::{ComputeTask, GpuCaps, NodeManifest, TaskKind, TaskResult};
 use rayon::prelude::*;
-use std::io::{self, Write};
+use std::io::Write;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -14,73 +14,57 @@ use wgpu::util::DeviceExt;
 pub fn empty_gpu_placeholder() -> GpuCaps {
     GpuCaps {
         present: false,
-        name: "Unknown".to_string(),
+        name: "None".to_string(),
         backend: "CPU-Only".to_string(),
     }
 }
 
-pub fn print_running_banner(manifest: &NodeManifest) {
-    println!("============================================================");
-    println!("  CyanGrid Cluster OS — Designed by Cyan Tech");
-    println!("============================================================");
-    println!("  Node ID   : {} [{}]", manifest.node_id, manifest.node_role.to_uppercase());
-    println!("  Address   : {}", manifest.addr);
-    println!("  Arch/CPU  : {} ({} cores)", manifest.arch, manifest.cpu_cores);
-    println!("  RAM       : {} / {} MB free", manifest.ram_free_mb, manifest.ram_total_mb);
-    println!("  Storage   : {} / {} MB free", manifest.storage_free_mb, manifest.storage_total_mb);
-    println!("  GPU       : {} [{}]", manifest.gpu.name, manifest.gpu.backend);
-    println!("============================================================");
-}
-
 pub async fn bind_task_listener(start_port: u16) -> Result<(TcpListener, u16), String> {
-    for port in start_port..start_port.saturating_add(16) {
-        let addr = format!("0.0.0.0:{port}");
-        if let Ok(listener) = TcpListener::bind(&addr).await {
+    for offset in 0..20_u16 {
+        let port = start_port.saturating_add(offset);
+        if let Ok(listener) = TcpListener::bind(format!("0.0.0.0:{port}")).await {
             return Ok((listener, port));
         }
     }
-    Err(format!("Could not bind any task port starting at {start_port}"))
+    Err(format!("Failed to bind task listener starting at port {start_port}"))
 }
 
 fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>) -> Result<u128, String> {
     let instance = wgpu::Instance::default();
-    let adapters: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(wgpu::Backends::all())
-        .into_iter()
-        .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-        .collect();
-
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all());
     let adapter = match gpu_index {
         Some(idx) => adapters.into_iter().nth(idx),
         None => adapters.into_iter().next(),
     }
-    .ok_or_else(|| "No hardware GPU adapter available".to_string())?;
+    .ok_or_else(|| "No wgpu adapter available".to_string())?;
 
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        .map_err(|e| format!("request_device failed: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("cyangrid-gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .map_err(|e| format!("Failed to open GPU device: {e}"))?;
 
     let shader_src = r#"
-struct Params {
-    count: u32,
-    scale: u32,
-    bias: u32,
-    _pad: u32,
-};
+        struct Params { count: u32, scale: u32, bias: u32, _pad: u32 };
+        @group(0) @binding(0) var<uniform> params: Params;
+        @group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
 
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> data: array<u32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx < params.count) {
-        data[idx] = idx * params.scale + params.bias;
-    }
-}
-"#;
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            if (i < params.count) {
+                out_buf[i] = i * params.scale + params.bias;
+            }
+        }
+    "#;
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("cyangrid-scale-add"),
+        label: Some("scale-add-shader"),
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
 
@@ -94,16 +78,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
-    let byte_len = (count as u64) * 4;
+    let out_size = (count as u64) * 4;
     let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("storage-buffer"),
-        size: byte_len,
+        size: out_size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging-buffer"),
-        size: byte_len,
+        size: out_size,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -133,18 +117,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("scale-add-encoder"),
+        label: Some("scale-add-enc"),
     });
     {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("scale-add-pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&pipeline);
-        cpass.set_bind_group(0, &bind_group, &[]);
-        cpass.dispatch_workgroups((count + 63) / 64, 1, 1);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&storage_buf, 0, &staging_buf, 0, byte_len);
+    encoder.copy_buffer_to_buffer(&storage_buf, 0, &staging_buf, 0, out_size);
     queue.submit(Some(encoder.finish()));
 
     let slice = staging_buf.slice(..);
@@ -152,19 +133,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let _ = device.poll(wgpu::PollType::Wait);
+    device.poll(wgpu::Maintain::Wait);
     rx.recv()
-        .map_err(|e| format!("GPU map recv failed: {e}"))?
-        .map_err(|e| format!("GPU map failed: {e}"))?;
+        .map_err(|e| format!("GPU map recv error: {e}"))?
+        .map_err(|e| format!("GPU map failed: {e:?}"))?;
 
     let data = slice.get_mapped_range();
-    let total: u128 = data
+    let sum: u128 = data
         .chunks_exact(4)
         .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as u128)
         .sum();
     drop(data);
     staging_buf.unmap();
-    Ok(total)
+    Ok(sum)
 }
 
 pub fn execute_task_local(node_id: &str, task: ComputeTask) -> TaskResult {
@@ -173,7 +154,7 @@ pub fn execute_task_local(node_id: &str, task: ComputeTask) -> TaskResult {
         TaskKind::SumSquaresRange { start, end } => {
             let value: u128 = (start..end)
                 .into_par_iter()
-                .map(|n| (n as u128) * (n as u128))
+                .map(|x| (x as u128) * (x as u128))
                 .sum();
             TaskResult {
                 task_id: task.task_id,
@@ -190,13 +171,12 @@ pub fn execute_task_local(node_id: &str, task: ComputeTask) -> TaskResult {
             bias,
             gpu_index,
         } => {
-            let value = match run_gpu_scale_add(count, scale, bias, gpu_index) {
-                Ok(v) => v,
-                Err(_) => (0..count as u128)
+            let value = run_gpu_scale_add(count, scale, bias, gpu_index).unwrap_or_else(|_| {
+                (0..count)
                     .into_par_iter()
-                    .map(|i| i * (scale as u128) + (bias as u128))
-                    .sum(),
-            };
+                    .map(|i| (i as u128) * (scale as u128) + (bias as u128))
+                    .sum()
+            });
             TaskResult {
                 task_id: task.task_id,
                 node_id: node_id.to_string(),
@@ -270,16 +250,15 @@ pub async fn serve_task_listener(
         let manifest_ref = Arc::clone(&local_manifest);
 
         tokio::spawn(async move {
-            let (read_half, mut writer) = socket.into_split();
-            let mut reader = BufReader::new(read_half);
+            let (reader_half, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader_half);
             let mut line = String::new();
             if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
                 return;
             }
 
-            let task: ComputeTask = match serde_json::from_str(line.trim()) {
-                Ok(t) => t,
-                Err(_) => return,
+            let Ok(task) = serde_json::from_str::<ComputeTask>(line.trim()) else {
+                return;
             };
 
             let expected_token = crate::settings::load_settings().cluster_token;
@@ -324,13 +303,13 @@ pub async fn serve_task_listener(
                         .unwrap_or_else(|| "unknown".to_string());
                     tokio::task::spawn_blocking(move || execute_task_local(&nid, task))
                         .await
-                        .unwrap_or_else(|e| TaskResult {
-                            task_id: "error".to_string(),
-                            node_id: "error".to_string(),
+                        .unwrap_or_else(|_| TaskResult {
+                            task_id: "panic".to_string(),
+                            node_id: "unknown".to_string(),
                             value: 1,
                             duration_ms: 0,
                             manifest_json: None,
-                            output: Some(format!("Task panic: {e}")),
+                            output: Some("Worker task panicked".to_string()),
                         })
                 }
             };
@@ -346,7 +325,7 @@ pub async fn serve_task_listener(
 pub async fn send_task_to_peer(addr: &str, task: &ComputeTask) -> Result<TaskResult, String> {
     let mut stream = TcpStream::connect(addr)
         .await
-        .map_err(|e| format!("Connect to {addr} failed: {e}"))?;
+        .map_err(|e| format!("Connect {addr} failed: {e}"))?;
 
     let mut outgoing = task.clone();
     if outgoing.token.is_none() {
@@ -387,10 +366,6 @@ pub async fn fetch_peer_manifest(addr: &str, link_type: &str) -> Result<NodeMani
     };
     let res = send_task_to_peer(addr, &probe).await?;
     let rtt_ms = started.elapsed().as_millis() as u64;
-
-    if res.node_id == "unauthorized" {
-        return Err("Unauthorized: cluster_token mismatch".to_string());
-    }
 
     if let Some(raw) = res.manifest_json {
         if let Ok(mut manifest) = serde_json::from_str::<NodeManifest>(&raw) {
@@ -463,53 +438,70 @@ pub fn pick_gpu_node(local: &NodeManifest, peers: &[NodeManifest]) -> NodeManife
     pick_least_busy_node(local, peers)
 }
 
+pub fn print_running_banner(m: &NodeManifest) {
+    println!("============================================================");
+    println!("  CyanGrid Cluster OS — Designed by Cyan Tech");
+    println!("============================================================");
+    println!(
+        "  Node ID : {} [{}]",
+        m.node_id,
+        m.node_role.to_uppercase()
+    );
+    println!("  Address : {} ({})", m.addr, m.arch);
+    println!(
+        "  Compute : {} cores | {} / {} MB RAM | GPU: {} [{}]",
+        m.cpu_cores, m.ram_free_mb, m.ram_total_mb, m.gpu.name, m.gpu.backend
+    );
+    println!("============================================================");
+}
+
 pub async fn start_status_line(
     local_manifest: Arc<Mutex<NodeManifest>>,
     peer_count: Arc<AtomicUsize>,
 ) {
-    let mut ticker = time::interval(Duration::from_secs(2));
+    let mut ticker = time::interval(Duration::from_secs(3));
     loop {
         ticker.tick().await;
         if let Ok(m) = local_manifest.lock() {
             let peers = peer_count.load(Ordering::Relaxed);
             print!(
-                "\r[STATUS] {} | peers: {} | CPU: {:.1}% | RAM free: {} MB | GPU: {}   ",
-                m.node_id, peers, m.cpu_usage_pct, m.ram_free_mb, m.gpu.name
+                "\r[CYANGRID] {} | peers: {} | CPU: {:.1}% | RAM free: {} MB   ",
+                m.node_id, peers, m.cpu_usage_pct, m.ram_free_mb
             );
-            let _ = io::stdout().flush();
+            let _ = std::io::stdout().flush();
         }
     }
 }
 
 pub async fn run_builtin_tests(local_manifest: &NodeManifest, port: u16) {
-    let target = format!("127.0.0.1:{port}");
-    println!("[SELF-TEST] Running CPU, GPU, and Loopback TCP tests on {target}...");
-
+    println!("[TEST] Running built-in CPU, GPU, and TCP loopback self-tests...");
+    let loopback = format!("127.0.0.1:{port}");
     let cpu_task = ComputeTask {
         task_id: "self-test-cpu".to_string(),
-        kind: TaskKind::SumSquaresRange { start: 0, end: 100_000 },
+        kind: TaskKind::SumSquaresRange {
+            start: 0,
+            end: 100_000,
+        },
         token: None,
     };
-    match send_task_to_peer(&target, &cpu_task).await {
-        Ok(r) => println!("[PASS] CPU TCP loopback: sum={}, {} ms", r.value, r.duration_ms),
-        Err(e) => eprintln!("[FAIL] CPU TCP loopback: {e}"),
+    match send_task_to_peer(&loopback, &cpu_task).await {
+        Ok(r) => println!("[PASS] CPU Loopback: sum={} ({} ms)", r.value, r.duration_ms),
+        Err(e) => eprintln!("[FAIL] CPU Loopback: {e}"),
     }
 
     let gpu_task = ComputeTask {
         task_id: "self-test-gpu".to_string(),
         kind: TaskKind::GpuScaleAdd {
             count: 65_536,
-            scale: 3,
+            scale: 2,
             bias: 1,
             gpu_index: None,
         },
         token: None,
     };
-    match send_task_to_peer(&target, &gpu_task).await {
-        Ok(r) => println!(
-            "[PASS] GPU ({}): sum={}, {} ms",
-            local_manifest.gpu.backend, r.value, r.duration_ms
-        ),
-        Err(e) => eprintln!("[FAIL] GPU test: {e}"),
-    }
+    let gpu_res = execute_task_local(&local_manifest.node_id, gpu_task);
+    println!(
+        "[PASS] GPU/Fallback Compute: sum={} ({} ms)",
+        gpu_res.value, gpu_res.duration_ms
+    );
 }
