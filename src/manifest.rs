@@ -1,50 +1,79 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuCaps {
-    pub index: usize,
     pub present: bool,
     pub name: String,
     pub backend: String,
-    pub device_type: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeManifest {
     pub node_id: String,
     pub addr: String,
     pub arch: String,
     pub cpu_cores: usize,
     pub ram_free_mb: u64,
+    #[serde(default)]
     pub storage_free_mb: u64,
     pub gpu: GpuCaps,
+    #[serde(default)]
     pub gpus: Vec<GpuCaps>,
+    #[serde(default)]
+    pub cpu_usage_pct: f32,
+    #[serde(default)]
+    pub ram_total_mb: u64,
+    #[serde(default)]
+    pub storage_total_mb: u64,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub link_type: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub eth_ifaces: Vec<String>,
+    #[serde(default)]
+    pub node_role: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TaskKind {
-    /// Sums `i * i` for `i` in `start..end` across local CPU cores
-    SumSquaresRange { start: u64, end: u64 },
-    /// Runs a `wgpu` compute shader over `count` elements: `out[i] = i * scale + bias`.
-    /// When `gpu_index` is `None`, dispatches across all detected GPUs on the node and sums totals.
+    SumSquaresRange {
+        start: u64,
+        end: u64,
+    },
     GpuScaleAdd {
         count: u32,
         scale: u32,
         bias: u32,
+        #[serde(default)]
         gpu_index: Option<usize>,
+    },
+    GetManifest,
+    ShellCommand {
+        cmd: String,
+        #[serde(default)]
+        work_dir: Option<String>,
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeTask {
     pub task_id: String,
     pub kind: TaskKind,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskResult {
     pub task_id: String,
-    pub worker_id: String,
+    pub node_id: String,
     pub value: u128,
-    pub duration_ms: u128,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub manifest_json: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
 }
