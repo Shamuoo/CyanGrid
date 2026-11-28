@@ -1,5 +1,4 @@
 use crate::manifest::{GpuCaps, NodeManifest};
-use std::collections::HashSet;
 use std::net::UdpSocket;
 use sysinfo::{Disks, System};
 use uuid::Uuid;
@@ -19,98 +18,103 @@ fn detect_local_ip() -> String {
 
 pub fn probe_gpus() -> Vec<GpuCaps> {
     let instance = wgpu::Instance::default();
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-
-    let mut seen = HashSet::new();
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all());
     let mut found = Vec::new();
 
     for adapter in adapters {
         let info = adapter.get_info();
-        let key = format!("{}::{:?}", info.name, info.backend);
-        if seen.insert(key) {
-            let idx = found.len();
-            found.push(GpuCaps {
-                index: idx,
-                present: true,
-                name: info.name,
-                backend: format!("{:?}", info.backend),
-                device_type: format!("{:?}", info.device_type),
-            });
+        if info.device_type == wgpu::DeviceType::Cpu {
+            continue;
         }
-    }
-
-    // Prefer discrete GPUs ahead of integrated/virtual GPUs for compute priority
-    found.sort_by_key(|g| {
-        if g.device_type.contains("DiscreteGpu") {
-            0_u8
-        } else if g.device_type.contains("IntegratedGpu") {
-            1_u8
-        } else {
-            2_u8
-        }
-    });
-
-    for (idx, gpu) in found.iter_mut().enumerate() {
-        gpu.index = idx;
+        found.push(GpuCaps {
+            present: true,
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+        });
     }
 
     if found.is_empty() {
-        vec![GpuCaps {
-            index: 0,
+        found.push(GpuCaps {
             present: false,
             name: "None".to_string(),
             backend: "CPU-Only".to_string(),
-            device_type: "Cpu".to_string(),
-        }]
-    } else {
-        found
+        });
     }
+
+    found
 }
 
-pub fn probe_gpu() -> GpuCaps {
-    probe_gpus().into_iter().next().unwrap_or(GpuCaps {
-        index: 0,
-        present: false,
-        name: "None".to_string(),
-        backend: "CPU-Only".to_string(),
-        device_type: "Cpu".to_string(),
-    })
-}
-
-fn probe_free_storage_mb() -> u64 {
-    let disks = Disks::new_with_refreshed_list()
-        .or_else(|_| Disks::new())
-        .unwrap_or_default();
-    let bytes: u64 = disks
-        .iter()
-        .filter(|d| d.total_space() > 0)
-        .map(|d| d.available_space())
-        .sum();
-    bytes / 1024 / 1024
+fn storage_totals_mb() -> (u64, u64) {
+    let disks = Disks::new_with_refreshed_list();
+    let mut total_bytes: u64 = 0;
+    let mut free_bytes: u64 = 0;
+    for d in disks.iter().filter(|d| d.total_space() > 0) {
+        total_bytes = total_bytes.saturating_add(d.total_space());
+        free_bytes = free_bytes.saturating_add(d.available_space());
+    }
+    (total_bytes / 1024 / 1024, free_bytes / 1024 / 1024)
 }
 
 pub fn collect_manifest(port: u16) -> NodeManifest {
-    let mut sys = System::new_all()
-        .unwrap_or_else(|_| System::new().expect("Failed to initialize sysinfo System"));
+    let mut sys = System::new_all();
     sys.refresh_all();
     let ip = detect_local_ip();
     let gpus = probe_gpus();
-    let primary_gpu = gpus.first().cloned().unwrap_or(GpuCaps {
-        index: 0,
-        present: false,
-        name: "None".to_string(),
-        backend: "CPU-Only".to_string(),
-        device_type: "Cpu".to_string(),
-    });
+    let primary_gpu = gpus[0].clone();
+    let (storage_total_mb, storage_free_mb) = storage_totals_mb();
+    let cfg = crate::settings::load_settings();
+
+    let node_id = if !cfg.node_name.trim().is_empty() {
+        cfg.node_name.trim().to_string()
+    } else {
+        format!("cyangrid-{}", &Uuid::new_v4().to_string()[..8])
+    };
 
     NodeManifest {
-        node_id: format!("cyan-{}", &Uuid::new_v4().to_string()[..8]),
+        node_id,
         addr: format!("{ip}:{port}"),
         arch: std::env::consts::ARCH.to_string(),
         cpu_cores: sys.cpus().len(),
         ram_free_mb: sys.available_memory() / 1024 / 1024,
-        storage_free_mb: probe_free_storage_mb(),
+        storage_free_mb,
         gpu: primary_gpu,
         gpus,
+        cpu_usage_pct: sys.global_cpu_usage(),
+        ram_total_mb: sys.total_memory() / 1024 / 1024,
+        storage_total_mb,
+        uptime_secs: System::uptime(),
+        link_type: "local".to_string(),
+        rtt_ms: Some(0),
+        eth_ifaces: crate::net::list_active_ethernet_interfaces()
+            .into_iter()
+            .map(|l| l.iface)
+            .collect(),
+        node_role: cfg.node_role,
+    }
+}
+
+pub fn refresh_live_manifest(sys: &mut System, manifest: &mut NodeManifest) {
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+
+    manifest.cpu_usage_pct = sys.global_cpu_usage();
+    manifest.ram_total_mb = sys.total_memory() / 1024 / 1024;
+    manifest.ram_free_mb = sys.available_memory() / 1024 / 1024;
+    manifest.uptime_secs = System::uptime();
+
+    let (storage_total_mb, storage_free_mb) = storage_totals_mb();
+    manifest.storage_total_mb = storage_total_mb;
+    manifest.storage_free_mb = storage_free_mb;
+
+    manifest.eth_ifaces = crate::net::list_active_ethernet_interfaces()
+        .into_iter()
+        .map(|l| l.iface)
+        .collect();
+    manifest.link_type = "local".to_string();
+
+    let cfg = crate::settings::load_settings();
+    manifest.node_role = cfg.node_role;
+    if !cfg.node_name.trim().is_empty() {
+        manifest.node_id = cfg.node_name.trim().to_string();
     }
 }
