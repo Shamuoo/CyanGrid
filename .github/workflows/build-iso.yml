@@ -76,16 +76,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Calculate next version number
+      - name: Calculate next version number (0.1.0v format)
         id: version
         run: |
           git fetch --tags --force
-          LATEST_TAG=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1)
+          LATEST_TAG=$(git tag --list '*.*.*v' --sort=-v:refname | head -n 1)
           COMMIT_MSG=$(git log -1 --pretty=%B)
           if [ -z "$LATEST_TAG" ]; then
-            NEXT_TAG="v0.1.0"
+            NEXT_TAG="0.1.0v"
           else
-            VER="${LATEST_TAG#v}"
+            VER="${LATEST_TAG%v}"
             IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
             if echo "$COMMIT_MSG" | grep -qi '\[major\]'; then
               MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
@@ -94,9 +94,10 @@ jobs:
             else
               PATCH=$((PATCH + 1))
             fi
-            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            NEXT_TAG="${MAJOR}.${MINOR}.${PATCH}v"
           fi
           echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Next release version: ${NEXT_TAG}"
 
       - name: Download all built ISOs
         uses: actions/download-artifact@v4
