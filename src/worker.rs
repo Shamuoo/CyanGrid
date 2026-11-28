@@ -38,7 +38,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
     }
     .ok_or_else(|| "No wgpu adapter available".to_string())?;
 
-   let (device, queue) = pollster::block_on(adapter.request_device(
+ let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("cyangrid-gpu"),
             required_features: wgpu::Features::empty(),
