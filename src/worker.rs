@@ -38,14 +38,16 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
     }
     .ok_or_else(|| "No wgpu adapter available".to_string())?;
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
+   let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("cyangrid-gpu"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
             memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
-        None,
+    ))
+    .map_err(|e| format!("Failed to open GPU device: {e}"))?;
     ))
     .map_err(|e| format!("Failed to open GPU device: {e}"))?;
 
@@ -67,14 +69,13 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
         label: Some("scale-add-shader"),
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
-
-    let params_bytes: Vec<u8> = [count, scale, bias, 0_u32]
+    let uniform_bytes: Vec<u8> = [count, scale, bias, 0_u32]
         .iter()
         .flat_map(|v| v.to_ne_bytes())
         .collect();
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params-buffer"),
-        contents: ¶ms_bytes,
+        contents: &uniform_bytes,
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
@@ -133,7 +134,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+      let _ = device.poll(wgpu::PollType::Wait);
     rx.recv()
         .map_err(|e| format!("GPU map recv error: {e}"))?
         .map_err(|e| format!("GPU map failed: {e:?}"))?;
@@ -297,10 +298,10 @@ pub async fn serve_task_listener(
                     }
                 }
                 _ => {
-                    let nid = manifest_ref
+                let nid = manifest_ref
                         .lock()
                         .map(|g| g.node_id.clone())
-                        .unwrap_or_else(|| "unknown".to_string());
+                        .unwrap_or_else(|_| "unknown".to_string());
                     tokio::task::spawn_blocking(move || execute_task_local(&nid, task))
                         .await
                         .unwrap_or_else(|_| TaskResult {
