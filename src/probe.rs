@@ -19,29 +19,27 @@ fn detect_local_ip() -> String {
 pub fn probe_gpus() -> Vec<GpuCaps> {
     let instance = wgpu::Instance::default();
     let adapters = instance.enumerate_adapters(wgpu::Backends::all());
-    let mut found = Vec::new();
 
-    for adapter in adapters {
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            continue;
-        }
-        found.push(GpuCaps {
-            present: true,
-            name: info.name,
-            backend: format!("{:?}", info.backend),
-        });
-    }
+    let mut gpus: Vec<GpuCaps> = adapters
+        .into_iter()
+        .map(|a| {
+            let info = a.get_info();
+            GpuCaps {
+                present: true,
+                name: info.name,
+                backend: format!("{:?}", info.backend),
+            }
+        })
+        .collect();
 
-    if found.is_empty() {
-        found.push(GpuCaps {
+    if gpus.is_empty() {
+        gpus.push(GpuCaps {
             present: false,
             name: "None".to_string(),
             backend: "CPU-Only".to_string(),
         });
     }
-
-    found
+    gpus
 }
 
 fn storage_totals_mb() -> (u64, u64) {
@@ -58,23 +56,24 @@ fn storage_totals_mb() -> (u64, u64) {
 pub fn collect_manifest(port: u16) -> NodeManifest {
     let mut sys = System::new_all();
     sys.refresh_all();
+
+    let cfg = crate::settings::load_settings();
     let ip = detect_local_ip();
     let gpus = probe_gpus();
     let primary_gpu = gpus[0].clone();
     let (storage_total_mb, storage_free_mb) = storage_totals_mb();
-    let cfg = crate::settings::load_settings();
 
     let node_id = if !cfg.node_name.trim().is_empty() {
         cfg.node_name.trim().to_string()
     } else {
-        format!("cyangrid-{}", &Uuid::new_v4().to_string()[..8])
+        format!("cg-{}", &Uuid::new_v4().to_string()[..8])
     };
 
     NodeManifest {
         node_id,
         addr: format!("{ip}:{port}"),
         arch: std::env::consts::ARCH.to_string(),
-        cpu_cores: sys.cpus().len(),
+        cpu_cores: sys.cpus().len().max(1),
         ram_free_mb: sys.available_memory() / 1024 / 1024,
         storage_free_mb,
         gpu: primary_gpu,
@@ -97,6 +96,12 @@ pub fn refresh_live_manifest(sys: &mut System, manifest: &mut NodeManifest) {
     sys.refresh_cpu_usage();
     sys.refresh_memory();
 
+    let cfg = crate::settings::load_settings();
+    if !cfg.node_name.trim().is_empty() {
+        manifest.node_id = cfg.node_name.trim().to_string();
+    }
+    manifest.node_role = cfg.node_role;
+
     manifest.cpu_usage_pct = sys.global_cpu_usage();
     manifest.ram_total_mb = sys.total_memory() / 1024 / 1024;
     manifest.ram_free_mb = sys.available_memory() / 1024 / 1024;
@@ -111,10 +116,4 @@ pub fn refresh_live_manifest(sys: &mut System, manifest: &mut NodeManifest) {
         .map(|l| l.iface)
         .collect();
     manifest.link_type = "local".to_string();
-
-    let cfg = crate::settings::load_settings();
-    manifest.node_role = cfg.node_role;
-    if !cfg.node_name.trim().is_empty() {
-        manifest.node_id = cfg.node_name.trim().to_string();
-    }
 }
