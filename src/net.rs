@@ -1,5 +1,5 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
-use crate::worker::{empty_gpu_placeholder, send_task_to_peer};
+use crate::manifest::NodeManifest;
+use crate::worker::fetch_peer_manifest;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
@@ -31,7 +31,7 @@ pub fn register_peer(
 }
 
 pub async fn start_udp_discovery(
-    local_manifest: NodeManifest,
+    local_manifest: Arc<Mutex<NodeManifest>>,
     peer_count: Arc<AtomicUsize>,
     peers_list: Arc<Mutex<Vec<NodeManifest>>>,
 ) {
@@ -45,39 +45,45 @@ pub async fn start_udp_discovery(
     };
     let _ = socket.set_broadcast(true);
 
-    let announce_bytes = match serde_json::to_vec(&local_manifest) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-
     let send_socket = Arc::new(socket);
     let recv_socket = Arc::clone(&send_socket);
-    let sender_local = local_manifest.clone();
+    let sender_local = Arc::clone(&local_manifest);
 
     tokio::spawn(async move {
         let mut ticker = time::interval(Duration::from_secs(2));
         loop {
             ticker.tick().await;
-            let _ = send_socket
-                .send_to(
-                    &announce_bytes,
-                    format!("255.255.255.255:{DISCOVERY_UDP_PORT}"),
-                )
-                .await;
-            let _ = send_socket
-                .send_to(&announce_bytes, format!("127.0.0.1:{DISCOVERY_UDP_PORT}"))
-                .await;
+            let bytes = sender_local
+                .lock()
+                .ok()
+                .and_then(|g| serde_json::to_vec(&*g).ok());
+            if let Some(announce_bytes) = bytes {
+                let _ = send_socket
+                    .send_to(
+                        &announce_bytes,
+                        format!("255.255.255.255:{DISCOVERY_UDP_PORT}"),
+                    )
+                    .await;
+                let _ = send_socket
+                    .send_to(&announce_bytes, format!("127.0.0.1:{DISCOVERY_UDP_PORT}"))
+                    .await;
+            }
         }
     });
 
-    let mut buf = vec![0_u8; 8192];
+    let mut buf = vec![0_u8; 16384];
     loop {
         match recv_socket.recv_from(&mut buf).await {
             Ok((len, _src)) => {
-                if let Ok(remote) = serde_json::from_slice::<NodeManifest>(&buf[..len]) {
-                    if remote.node_id != sender_local.node_id
-                        && remote.addr != sender_local.addr
-                    {
+                if let Ok(mut remote) = serde_json::from_slice::<NodeManifest>(&buf[..len]) {
+                    let (local_id, local_addr) = local_manifest
+                        .lock()
+                        .map(|g| (g.node_id.clone(), g.addr.clone()))
+                        .unwrap_or_default();
+                    if remote.node_id != local_id && remote.addr != local_addr {
+                        if remote.link_type.is_empty() || remote.link_type == "local" {
+                            remote.link_type = "udp-lan".to_string();
+                        }
                         register_peer(remote, &peers_list, &peer_count);
                     }
                 }
@@ -91,19 +97,24 @@ pub async fn start_udp_discovery(
 }
 
 pub async fn start_subnet_scanner(
-    local_manifest: NodeManifest,
+    local_manifest: Arc<Mutex<NodeManifest>>,
     peer_count: Arc<AtomicUsize>,
     peers_list: Arc<Mutex<Vec<NodeManifest>>>,
 ) {
-    let local_ip_str = local_manifest.addr.split(':').next().unwrap_or("127.0.0.1");
-    let parsed_ip: Option<Ipv4Addr> = local_ip_str.parse::<IpAddr>().ok().and_then(|ip| match ip {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(_) => None,
-    });
-
     let mut ticker = time::interval(Duration::from_secs(12));
     loop {
         ticker.tick().await;
+
+        let local_addr = local_manifest
+            .lock()
+            .map(|g| g.addr.clone())
+            .unwrap_or_else(|_| "127.0.0.1:7421".to_string());
+        let local_ip_str = local_addr.split(':').next().unwrap_or("127.0.0.1");
+        let parsed_ip: Option<Ipv4Addr> =
+            local_ip_str.parse::<IpAddr>().ok().and_then(|ip| match ip {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
 
         let mut candidate_ips: Vec<Ipv4Addr> = vec![Ipv4Addr::new(127, 0, 0, 1)];
         if let Some(ip) = parsed_ip {
@@ -123,7 +134,7 @@ pub async fn start_subnet_scanner(
             for &ip in batch {
                 for &port in &ports {
                     let target = format!("{ip}:{port}");
-                    if target == local_manifest.addr {
+                    if target == local_addr {
                         continue;
                     }
                     let already_known = peers_list
@@ -144,32 +155,13 @@ pub async fn start_subnet_scanner(
                         .await;
                         if let Ok(Ok(stream)) = connect_ok {
                             drop(stream);
-                            let ping = ComputeTask {
-                                task_id: "net-scan-probe".to_string(),
-                                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
-                            };
-                            if time::timeout(
-                                Duration::from_millis(600),
-                                send_task_to_peer(&target, &ping),
+                            if let Ok(Ok(manifest)) = time::timeout(
+                                Duration::from_millis(700),
+                                fetch_peer_manifest(&target, "subnet-tcp"),
                             )
                             .await
-                            .is_ok()
                             {
-                                let gpu = empty_gpu_placeholder();
-                                register_peer(
-                                    NodeManifest {
-                                        node_id: format!("peer-{target}"),
-                                        addr: target.clone(),
-                                        arch: "discovered".to_string(),
-                                        cpu_cores: 0,
-                                        ram_free_mb: 0,
-                                        storage_free_mb: 0,
-                                        gpu: gpu.clone(),
-                                        gpus: vec![gpu],
-                                    },
-                                    &peers_ref,
-                                    &count_ref,
-                                );
+                                register_peer(manifest, &peers_ref, &count_ref);
                             }
                         }
                     }));
@@ -199,30 +191,32 @@ pub async fn start_heartbeat_pruner(
             continue;
         }
 
-        let mut alive_ids = Vec::new();
+        let mut refreshed: Vec<NodeManifest> = Vec::new();
         for peer in &snapshot {
-            let probe = ComputeTask {
-                task_id: "heartbeat-ping".to_string(),
-                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
+            let link = if peer.link_type.is_empty() {
+                "tcp".to_string()
+            } else {
+                peer.link_type.clone()
             };
             let check = time::timeout(
                 Duration::from_secs(2),
-                send_task_to_peer(&peer.addr, &probe),
+                fetch_peer_manifest(&peer.addr, &link),
             )
             .await;
 
-            if matches!(check, Ok(Ok(_))) {
-                alive_ids.push(peer.node_id.clone());
-            } else {
-                println!(
-                    "\n[PEER PRUNED] {} ({}) did not respond to heartbeat",
-                    peer.node_id, peer.addr
-                );
+            match check {
+                Ok(Ok(updated)) => refreshed.push(updated),
+                _ => {
+                    println!(
+                        "\n[PEER PRUNED] {} ({}) did not respond to heartbeat",
+                        peer.node_id, peer.addr
+                    );
+                }
             }
         }
 
         if let Ok(mut guard) = peers_list.lock() {
-            guard.retain(|p| alive_ids.contains(&p.node_id));
+            *guard = refreshed;
             peer_count.store(guard.len(), Ordering::Relaxed);
         }
     }
@@ -279,7 +273,7 @@ pub fn list_active_ethernet_interfaces() -> Vec<EthernetLinkInfo> {
 }
 
 pub async fn start_direct_ethernet_pairing(
-    local_manifest: NodeManifest,
+    local_manifest: Arc<Mutex<NodeManifest>>,
     peer_count: Arc<AtomicUsize>,
     peers_list: Arc<Mutex<Vec<NodeManifest>>>,
 ) {
@@ -294,7 +288,11 @@ pub async fn start_direct_ethernet_pairing(
             continue;
         }
 
-        let local_ip_str = local_manifest.addr.split(':').next().unwrap_or("127.0.0.1");
+        let local_addr = local_manifest
+            .lock()
+            .map(|g| g.addr.clone())
+            .unwrap_or_else(|_| "127.0.0.1:7421".to_string());
+        let local_ip_str = local_addr.split(':').next().unwrap_or("127.0.0.1");
         let parsed_local_ip: Option<Ipv4Addr> =
             local_ip_str.parse::<IpAddr>().ok().and_then(|ip| match ip {
                 IpAddr::V4(v4) => Some(v4),
@@ -323,7 +321,7 @@ pub async fn start_direct_ethernet_pairing(
             for &ip in batch {
                 for &port in &ports {
                     let target = format!("{ip}:{port}");
-                    if target == local_manifest.addr {
+                    if target == local_addr {
                         continue;
                     }
                     let already_known = peers_list
@@ -350,36 +348,17 @@ pub async fn start_direct_ethernet_pairing(
                         .await;
                         if let Ok(Ok(stream)) = conn {
                             drop(stream);
-                            let ping = ComputeTask {
-                                task_id: "eth-autopair".to_string(),
-                                kind: TaskKind::SumSquaresRange { start: 0, end: 4 },
-                            };
-                            if time::timeout(
-                                Duration::from_millis(500),
-                                send_task_to_peer(&target, &ping),
+                            if let Ok(Ok(manifest)) = time::timeout(
+                                Duration::from_millis(600),
+                                fetch_peer_manifest(&target, "eth-direct"),
                             )
                             .await
-                            .is_ok()
                             {
                                 println!(
-                                    "\n[ETH AUTO-PAIR] Paired with {} over [{}]",
-                                    target, ifaces_label
+                                    "\n[ETH AUTO-PAIR] Paired with {} ({}) over [{}]",
+                                    manifest.node_id, target, ifaces_label
                                 );
-                                let gpu = empty_gpu_placeholder();
-                                register_peer(
-                                    NodeManifest {
-                                        node_id: format!("eth-{target}"),
-                                        addr: target.clone(),
-                                        arch: "eth-direct".to_string(),
-                                        cpu_cores: 0,
-                                        ram_free_mb: 0,
-                                        storage_free_mb: 0,
-                                        gpu: gpu.clone(),
-                                        gpus: vec![gpu],
-                                    },
-                                    &peers_ref,
-                                    &count_ref,
-                                );
+                                register_peer(manifest, &peers_ref, &count_ref);
                             }
                         }
                     }));
