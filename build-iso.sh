@@ -45,6 +45,9 @@ if [ ! -f "/usr/share/debootstrap/scripts/$DEBIAN_SUITE" ]; then
   sudo ln -s sid "/usr/share/debootstrap/scripts/$DEBIAN_SUITE"
 fi
 
+sudo rm -rf "$WORK_DIR"
+mkdir -p "$ROOTFS_DIR" "$ISO_ROOT/live" "$ISO_ROOT/boot/grub"
+
 cd "$REPO_DIR"
 if [ "$TARGET_ARCH" = "amd64" ]; then
   cargo build --release --target "$RUST_TARGET"
@@ -55,13 +58,20 @@ elif [ "$TARGET_ARCH" = "arm64" ]; then
     cargo build --release --target "$RUST_TARGET"
   BIN_PATH="$REPO_DIR/target/$RUST_TARGET/release/cyangrid"
 else
-  docker run --rm --platform linux/386 -v "$REPO_DIR:/src" -w /src rust:1-bookworm \
-    cargo build --release --target-dir /src/target-i386
+  # Vendor crates on the 64-bit host so the 32-bit container builds offline without libcurl panicking
+  VENDOR_DIR="$WORK_DIR/vendor"
+  mkdir -p "$VENDOR_DIR"
+  cargo vendor "$VENDOR_DIR" >/dev/null
+  docker run --rm --platform linux/386 --ulimit nofile=65536:65536 \
+    -v "$REPO_DIR:/src" -v "$VENDOR_DIR:/vendor:ro" -w /src \
+    rust:1-bookworm \
+    cargo build --release --offline \
+      --config 'source.crates-io.replace-with="vendored-sources"' \
+      --config 'source.vendored-sources.directory="/vendor"' \
+      --target-dir /src/target-i386
+  rm -rf "$VENDOR_DIR"
   BIN_PATH="$REPO_DIR/target-i386/release/cyangrid"
 fi
-
-sudo rm -rf "$WORK_DIR"
-mkdir -p "$ROOTFS_DIR" "$ISO_ROOT/live" "$ISO_ROOT/boot/grub"
 
 if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo debootstrap --arch=arm64 --foreign --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
