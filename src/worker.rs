@@ -29,7 +29,12 @@ pub async fn bind_task_listener(start_port: u16) -> Result<(TcpListener, u16), S
     Err(format!("Failed to bind task listener starting at port {start_port}"))
 }
 
-fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>) -> Result<u128, String> {
+fn run_gpu_scale_add(
+    count: u32,
+    scale: u32,
+    bias: u32,
+    gpu_index: Option<usize>,
+) -> Result<u128, String> {
     let instance = wgpu::Instance::default();
     let adapters = instance.enumerate_adapters(wgpu::Backends::all());
     let adapter = match gpu_index {
@@ -38,17 +43,13 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
     }
     .ok_or_else(|| "No wgpu adapter available".to_string())?;
 
- let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("cyangrid-gpu"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
-    .map_err(|e| format!("Failed to open GPU device: {e}"))?;
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("cyangrid-gpu"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .map_err(|e| format!("Failed to open GPU device: {e}"))?;
 
     let shader_src = r#"
@@ -69,6 +70,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
         label: Some("scale-add-shader"),
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
+
     let uniform_bytes: Vec<u8> = [count, scale, bias, 0_u32]
         .iter()
         .flat_map(|v| v.to_ne_bytes())
@@ -134,7 +136,7 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-      let _ = device.poll(wgpu::PollType::Wait);
+    let _ = device.poll(wgpu::PollType::Wait);
     rx.recv()
         .map_err(|e| format!("GPU map recv error: {e}"))?
         .map_err(|e| format!("GPU map failed: {e:?}"))?;
