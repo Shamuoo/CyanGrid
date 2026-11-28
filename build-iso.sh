@@ -63,13 +63,17 @@ else
   docker run --rm \
     -v "$REPO_DIR:/src" -w /src \
     rust:1-bookworm \
-    bash -lc '
+    bash -c '
       set -euo pipefail
+      export PATH="/usr/local/cargo/bin:$PATH"
       apt-get update -qq
       apt-get install -y -qq --no-install-recommends gcc-i686-linux-gnu
       rustup target add i686-unknown-linux-gnu
       CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=i686-linux-gnu-gcc \
         cargo build --release --target i686-unknown-linux-gnu --target-dir /src/target-i386
+    '
+  BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
+fi
     '
   BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
 fi
