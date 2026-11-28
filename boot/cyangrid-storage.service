@@ -1,0 +1,13 @@
+[Unit]
+Description=CyanGrid Cross-Node Shared Storage (NFS + mergerfs)
+After=cyangrid.service nfs-server.service
+Wants=nfs-server.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cyangrid-cluster-storage
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
