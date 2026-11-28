@@ -17,10 +17,28 @@ if [ "$EDITION" != "node" ] && [ "$EDITION" != "terminal" ]; then
 fi
 
 case "$TARGET_ARCH" in
-  amd64) DEBIAN_SUITE="trixie"; KERNEL_PKG="linux-image-amd64"; RUST_TARGET="x86_64-unknown-linux-gnu" ;;
-  i386)  DEBIAN_SUITE="bookworm"; KERNEL_PKG="linux-image-686-pae"; RUST_TARGET="i686-unknown-linux-gnu" ;;
-  arm64) DEBIAN_SUITE="trixie"; KERNEL_PKG="linux-image-arm64"; RUST_TARGET="aarch64-unknown-linux-gnu" ;;
-  *) echo "Unsupported arch: $TARGET_ARCH (amd64, i386, arm64)"; exit 1 ;;
+  amd64)
+    DEBIAN_SUITE="trixie"
+    KERNEL_PKG="linux-image-amd64"
+    RUST_TARGET="x86_64-unknown-linux-gnu"
+    CHROOT_GRUB_PKG=""
+    ;;
+  i386)
+    DEBIAN_SUITE="bookworm"
+    KERNEL_PKG="linux-image-686-pae"
+    RUST_TARGET="i686-unknown-linux-gnu"
+    CHROOT_GRUB_PKG=""
+    ;;
+  arm64)
+    DEBIAN_SUITE="trixie"
+    KERNEL_PKG="linux-image-arm64"
+    RUST_TARGET="aarch64-unknown-linux-gnu"
+    CHROOT_GRUB_PKG="grub-efi-arm64-bin"
+    ;;
+  *)
+    echo "Unsupported arch: $TARGET_ARCH (amd64, i386, arm64)"
+    exit 1
+    ;;
 esac
 
 if [ ! -f "/usr/share/debootstrap/scripts/$DEBIAN_SUITE" ]; then
@@ -47,7 +65,10 @@ mkdir -p "$ROOTFS_DIR" "$ISO_ROOT/live" "$ISO_ROOT/boot/grub"
 
 if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo debootstrap --arch=arm64 --foreign --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
-  sudo cp /usr/bin/qemu-aarch64-static "$ROOTFS_DIR/usr/bin/"
+  # Copy static binary only on older hosts; Ubuntu 26.04+ qemu-user-binfmt handles chroot via kernel fix-binary flag
+  if command -v qemu-aarch64-static >/dev/null 2>&1; then
+    sudo cp "$(command -v qemu-aarch64-static)" "$ROOTFS_DIR/usr/bin/"
+  fi
   sudo chroot "$ROOTFS_DIR" /debootstrap/debootstrap --second-stage
 else
   sudo debootstrap --arch="$TARGET_ARCH" --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
@@ -87,7 +108,7 @@ apt-get install -y --no-install-recommends \
   ${KERNEL_PKG} live-boot systemd systemd-sysv dbus firmware-linux-free \
   ca-certificates curl libvulkan1 mesa-vulkan-drivers libudev1 \
   fuse3 mergerfs iproute2 iputils-ping whiptail python3 \
-  nfs-kernel-server nfs-common parted dosfstools e2fsprogs squashfs-tools grub2-common
+  nfs-kernel-server nfs-common parted dosfstools e2fsprogs squashfs-tools grub2-common ${CHROOT_GRUB_PKG}
 
 mkdir -p /etc/cyangrid /mnt/cyangrid/pool /mnt/cyangrid/cache /mnt/cyangrid/cluster
 if [ -f /etc/fuse.conf ]; then
@@ -206,7 +227,7 @@ EOF
 sudo chmod +x "$ROOTFS_DIR/tmp/setup-chroot.sh"
 sudo chroot "$ROOTFS_DIR" /tmp/setup-chroot.sh
 
-[ "$TARGET_ARCH" = "arm64" ] && sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static"
+[ "$TARGET_ARCH" = "arm64" ] && sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static" "$ROOTFS_DIR/usr/bin/qemu-aarch64"
 
 KERNEL_SRC="$(ls -1 "$ROOTFS_DIR"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_SRC="$(ls -1 "$ROOTFS_DIR"/boot/initrd.img-* | sort -V | tail -n 1)"
@@ -234,5 +255,11 @@ menuentry "CyanGrid Boot Settings Menu" {
 EOF
 
 sudo mksquashfs "$ROOTFS_DIR" "$ISO_ROOT/live/filesystem.squashfs" -comp xz -e boot
-grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
+
+if [ "$TARGET_ARCH" = "arm64" ]; then
+  grub-mkrescue -d "$ROOTFS_DIR/usr/lib/grub/arm64-efi" -o "$OUT_ISO" "$ISO_ROOT"
+else
+  grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
+fi
+
 echo "[CyanGrid ISO] Created: $OUT_ISO"
