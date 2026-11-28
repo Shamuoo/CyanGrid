@@ -5,7 +5,7 @@ mod settings;
 mod web;
 mod worker;
 
-use manifest::{ComputeTask, NodeManifest, TaskKind};
+use manifest::NodeManifest;
 use probe::DEFAULT_TASK_PORT;
 use std::process::Command;
 use std::sync::{atomic::AtomicUsize, Arc, Mutex};
