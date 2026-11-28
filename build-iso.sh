@@ -67,13 +67,10 @@ else
       set -euo pipefail
       export PATH="/usr/local/cargo/bin:$PATH"
       apt-get update -qq
-      apt-get install -y -qq --no-install-recommends gcc-i686-linux-gnu
+      apt-get install -y -qq --no-install-recommends gcc-i686-linux-gnu libc6-dev-i386-cross
       rustup target add i686-unknown-linux-gnu
       CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=i686-linux-gnu-gcc \
         cargo build --release --target i686-unknown-linux-gnu --target-dir /src/target-i386
-    '
-  BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
-fi
     '
   BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
 fi
@@ -132,8 +129,11 @@ else
   echo "user_allow_other" > /etc/fuse.conf
 fi
 
-DEFAULT_CAP=90
-[ "${EDITION}" = "terminal" ] && DEFAULT_CAP=70
+if [ "${EDITION}" = "terminal" ]; then
+  DEFAULT_CAP=70
+else
+  DEFAULT_CAP=90
+fi
 
 cat > /etc/cyangrid/cyangrid-config.json <<CFG
 {
@@ -242,7 +242,9 @@ EOF
 sudo chmod +x "$ROOTFS_DIR/tmp/setup-chroot.sh"
 sudo chroot "$ROOTFS_DIR" /tmp/setup-chroot.sh
 
-[ "$TARGET_ARCH" = "arm64" ] && sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static" "$ROOTFS_DIR/usr/bin/qemu-aarch64"
+if [ "$TARGET_ARCH" = "arm64" ]; then
+  sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static" "$ROOTFS_DIR/usr/bin/qemu-aarch64"
+fi
 
 KERNEL_SRC="$(ls -1 "$ROOTFS_DIR"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_SRC="$(ls -1 "$ROOTFS_DIR"/boot/initrd.img-* | sort -V | tail -n 1)"
