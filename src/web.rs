@@ -6,8 +6,11 @@ use crate::settings::{
 use crate::worker::{
     execute_task_local, fetch_peer_manifest, pick_least_busy_node, send_task_to_peer,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::net::UdpSocket;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -26,6 +29,7 @@ struct TaskRequest {
 struct PowerRequest {
     target_addr: String,
     action: String, // "reboot", "shutdown", "forget"
+    node_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +43,18 @@ struct DockerActionRequest {
 struct DockerDeployRequest {
     target_addr: String,
     template: String, // "jellyfin", "homeassistant", "ollama", "syncthing"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WolNode {
+    node_id: String,
+    mac: String,
+    last_ip: String,
+}
+
+#[derive(Deserialize)]
+struct WolWakeRequest {
+    mac: String,
 }
 
 fn push_log(logs: &Arc<Mutex<Vec<String>>>, msg: String) {
@@ -56,6 +72,92 @@ fn is_safe_ident(s: &str) -> bool {
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn wol_store_path() -> &'static str {
+    if Path::new("/etc/cyangrid").exists() {
+        "/etc/cyangrid/wol-nodes.json"
+    } else {
+        "wol-nodes.json"
+    }
+}
+
+fn load_wol_nodes() -> Vec<WolNode> {
+    let path = wol_store_path();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<WolNode>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_wol_nodes(nodes: &[WolNode]) -> Result<(), String> {
+    let path = wol_store_path();
+    if let Some(parent) = Path::new(path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(nodes).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
+    let parts: Vec<&str> = mac.trim().split(|c| c == ':' || c == '-').collect();
+    if parts.len() != 6 {
+        return Err("MAC must have 6 hex octets (e.g. AA:BB:CC:DD:EE:FF)".to_string());
+    }
+    let mut bytes = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        bytes[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("Invalid hex octet in MAC: {p}"))?;
+    }
+    Ok(bytes)
+}
+
+fn send_wol_magic_packet(mac: &str) -> Result<String, String> {
+    let mac_bytes = parse_mac(mac)?;
+    let mut packet = [0u8; 102];
+    for b in &mut packet[0..6] {
+        *b = 0xFF;
+    }
+    for i in 0..16 {
+        let offset = 6 + i * 6;
+        packet[offset..offset + 6].copy_from_slice(&mac_bytes);
+    }
+
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind failed: {e}"))?;
+    socket
+        .set_broadcast(true)
+        .map_err(|e| format!("UDP set_broadcast failed: {e}"))?;
+    socket
+        .send_to(&packet, "255.255.255.255:9")
+        .map_err(|e| format!("Failed to send WoL packet: {e}"))?;
+
+    Ok(format!("Sent Wake-on-LAN magic packet to {}", mac.to_uppercase()))
+}
+
+fn lookup_arp_mac(ip: &str) -> Option<String> {
+    let content = fs::read_to_string("/proc/net/arp").ok()?;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 && cols[0] == ip && cols[3] != "00:00:00:00:00:00" {
+            return Some(cols[3].to_uppercase());
+        }
+    }
+    None
+}
+
+fn upsert_wol_node(node_id: String, mac: String, last_ip: String) {
+    let clean_mac = mac.trim().to_uppercase();
+    if parse_mac(&clean_mac).is_err() {
+        return;
+    }
+    let mut list = load_wol_nodes();
+    list.retain(|n| n.mac.to_uppercase() != clean_mac && n.node_id != node_id);
+    list.push(WolNode {
+        node_id,
+        mac: clean_mac,
+        last_ip,
+    });
+    let _ = save_wol_nodes(&list);
 }
 
 async fn run_shell_on_target(
@@ -144,6 +246,24 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   </div>
 
   <div class="card">
+    <h2>Wake-on-LAN (Saved / Powered-Off Nodes)</h2>
+    <div class="row">
+      <input id="wol-name" type="text" placeholder="Node name (e.g. archive-tower)" style="width:200px" />
+      <input id="wol-mac" type="text" placeholder="MAC (AA:BB:CC:DD:EE:FF)" style="width:210px" />
+      <input id="wol-ip" type="text" placeholder="Last IP (optional)" style="width:150px" />
+      <button onclick="saveWolNode()" class="btn-ok">Save MAC</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Node Name</th><th>MAC Address</th><th>Last IP</th><th>Actions</th></tr>
+      </thead>
+      <tbody id="wol-body">
+        <tr><td colspan="4" style="color:#64748b;">No saved MACs yet. Shutting down a peer saves its MAC automatically.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
     <h2>Cluster Docker Manager (amd64 / arm64)</h2>
     <div class="row">
       <select id="docker-target-node"></select>
@@ -219,12 +339,14 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     let localAddr = '';
 
     async function refresh() {
-      const [statusRes, settingsRes] = await Promise.all([
+      const [statusRes, settingsRes, wolRes] = await Promise.all([
         fetch('/api/status'),
-        fetch('/api/settings')
+        fetch('/api/settings'),
+        fetch('/api/wol/list')
       ]);
       const data = await statusRes.json();
       currentSettings = await settingsRes.json();
+      const wolNodes = await wolRes.json();
       localAddr = data.local.addr;
 
       const allDevices = [data.local, ...(data.peers || [])];
@@ -243,6 +365,23 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         : '<option value="">No amd64/arm64 nodes</option>';
       if ([...dockerSel.options].some(o => o.value === prevDockerTarget)) {
         dockerSel.value = prevDockerTarget;
+      }
+
+      // Render Wake-on-LAN table
+      const wolBody = document.getElementById('wol-body');
+      if (!wolNodes.length) {
+        wolBody.innerHTML = '<tr><td colspan="4" style="color:#64748b;">No saved MACs yet. Shutting down a peer saves its MAC automatically.</td></tr>';
+      } else {
+        wolBody.innerHTML = wolNodes.map(w => `
+          <tr>
+            <td><b>${w.node_id}</b></td>
+            <td style="font-family:monospace;">${w.mac}</td>
+            <td style="color:#94a3b8;">${w.last_ip || '—'}</td>
+            <td style="white-space:nowrap;">
+              <button class="btn-sm btn-ok" onclick="wakeNode('${w.mac}', '${w.node_id}')">Wake Up (WoL)</button>
+              <button class="btn-sm btn-danger" onclick="deleteWolNode('${w.mac}')">Remove</button>
+            </td>
+          </tr>`).join('');
       }
 
       // Render Visual Drive Rack
@@ -309,12 +448,49 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       document.getElementById('logs').textContent = (data.logs || []).join('\n');
     }
 
-    async function powerAction(target_addr, action, nodeId) {
-      if (!confirm(`Are you sure you want to ${action.toUpperCase()} node "${nodeId}"?`)) return;
+    async function powerAction(target_addr, action, node_id) {
+      if (!confirm(`Are you sure you want to ${action.toUpperCase()} node "${node_id}"?`)) return;
       const r = await fetch('/api/power', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target_addr, action })
+        body: JSON.stringify({ target_addr, action, node_id })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function saveWolNode() {
+      const node_id = document.getElementById('wol-name').value.trim();
+      const mac = document.getElementById('wol-mac').value.trim();
+      const last_ip = document.getElementById('wol-ip').value.trim();
+      if (!node_id || !mac) return alert('Enter both Node Name and MAC address.');
+      const r = await fetch('/api/wol/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id, mac, last_ip })
+      });
+      alert(await r.text());
+      document.getElementById('wol-name').value = '';
+      document.getElementById('wol-mac').value = '';
+      document.getElementById('wol-ip').value = '';
+      refresh();
+    }
+
+    async function wakeNode(mac, node_id) {
+      const r = await fetch('/api/wol/wake', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mac })
+      });
+      alert(`${node_id}: ` + await r.text());
+      refresh();
+    }
+
+    async function deleteWolNode(mac) {
+      const r = await fetch('/api/wol/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mac })
       });
       alert(await r.text());
       refresh();
@@ -504,298 +680,24 @@ pub async fn start_web_server(
                             serde_json::to_string(&s).unwrap_or_default(),
                         )
                     }
-                    ("POST", "/api/power") => match serde_json::from_str::<PowerRequest>(body) {
-                        Ok(pr) => match pr.action.as_str() {
-                            "forget" => {
-                                peers_ref.lock().unwrap().remove(&pr.target_addr);
-                                let msg = format!("Removed peer {} from cluster list", pr.target_addr);
-                                push_log(&logs_ref, msg.clone());
-                                ("200 OK", "text/plain", msg)
-                            }
-                            "reboot" => {
-                                let cmd = "nohup sh -c 'sleep 1 && sudo systemctl reboot' >/dev/null 2>&1 & echo 'Reboot scheduled'".to_string();
-                                match run_shell_on_target(&pr.target_addr, cmd, &local_ref).await {
-                                    Ok(out) => {
-                                        let msg = format!("Reboot sent to {}: {}", pr.target_addr, out);
-                                        push_log(&logs_ref, msg.clone());
-                                        ("200 OK", "text/plain", msg)
-                                    }
-                                    Err(e) => ("400 Bad Request", "text/plain", e),
-                                }
-                            }
-                            "shutdown" => {
-                                let cmd = "nohup sh -c 'sleep 1 && sudo systemctl poweroff' >/dev/null 2>&1 & echo 'Shutdown scheduled'".to_string();
-                                match run_shell_on_target(&pr.target_addr, cmd, &local_ref).await {
-                                    Ok(out) => {
-                                        let msg = format!("Shutdown sent to {}: {}", pr.target_addr, out);
-                                        push_log(&logs_ref, msg.clone());
-                                        ("200 OK", "text/plain", msg)
-                                    }
-                                    Err(e) => ("400 Bad Request", "text/plain", e),
-                                }
-                            }
-                            _ => (
-                                "400 Bad Request",
-                                "text/plain",
-                                "Unknown power action (use reboot, shutdown, forget)".to_string(),
-                            ),
-                        },
-                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
-                    },
-                    ("GET", "/api/docker/list") => {
-                        let local_m = local_ref.lock().unwrap().clone();
-                        let peer_list: Vec<NodeManifest> =
-                            peers_ref.lock().unwrap().values().cloned().collect();
-                        let mut nodes = vec![local_m];
-                        nodes.extend(peer_list);
-
-                        let mut containers = Vec::new();
-                        let cmd = "command -v docker >/dev/null 2>&1 && docker ps -a --format '{{json .}}' || true".to_string();
-
-                        for n in nodes {
-                            if n.arch == "x86" || n.arch == "i386" {
-                                continue;
-                            }
-                            if let Ok(out) = run_shell_on_target(&n.addr, cmd.clone(), &local_ref).await {
-                                for line in out.lines() {
-                                    let trimmed = line.trim();
-                                    if !trimmed.starts_with('{') {
-                                        continue;
-                                    }
-                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                        containers.push(serde_json::json!({
-                                            "node_id": n.node_id,
-                                            "addr": n.addr,
-                                            "arch": n.arch,
-                                            "id": v.get("ID").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "name": v.get("Names").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "image": v.get("Image").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "status": v.get("Status").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "state": v.get("State").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "ports": v.get("Ports").and_then(|x| x.as_str()).unwrap_or("")
-                                        }));
-                                    }
-                                }
-                            }
-                        }
+                    ("GET", "/api/wol/list") => {
+                        let list = load_wol_nodes();
                         (
                             "200 OK",
                             "application/json",
-                            serde_json::Value::Array(containers).to_string(),
+                            serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()),
                         )
                     }
-                    ("POST", "/api/docker/action") => {
-                        match serde_json::from_str::<DockerActionRequest>(body) {
-                            Ok(dr) => {
-                                if !is_safe_ident(&dr.container) {
-                                    ("400 Bad Request", "text/plain", "Invalid container name".to_string())
-                                } else {
-                                    let cmd = match dr.action.as_str() {
-                                        "start" => Some(format!("docker start {}", dr.container)),
-                                        "stop" => Some(format!("docker stop {}", dr.container)),
-                                        "restart" => Some(format!("docker restart {}", dr.container)),
-                                        "rm" => Some(format!("docker rm -f {}", dr.container)),
-                                        "logs" => Some(format!("docker logs --tail 60 {}", dr.container)),
-                                        _ => None,
-                                    };
-                                    match cmd {
-                                        Some(c) => match run_shell_on_target(&dr.target_addr, c, &local_ref).await {
-                                            Ok(out) => {
-                                                push_log(
-                                                    &logs_ref,
-                                                    format!("Docker {} {} on {}", dr.action, dr.container, dr.target_addr),
-                                                );
-                                                ("200 OK", "text/plain", out)
-                                            }
-                                            Err(e) => ("400 Bad Request", "text/plain", e),
-                                        },
-                                        None => ("400 Bad Request", "text/plain", "Invalid docker action".to_string()),
-                                    }
-                                }
+                    ("POST", "/api/wol/save") => match serde_json::from_str::<WolNode>(body) {
+                        Ok(wn) => match parse_mac(&wn.mac) {
+                            Ok(_) => {
+                                upsert_wol_node(wn.node_id.clone(), wn.mac.clone(), wn.last_ip);
+                                let msg = format!("Saved WoL MAC {} for {}", wn.mac.to_uppercase(), wn.node_id);
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
                             }
-                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
-                        }
-                    }
-                    ("POST", "/api/docker/deploy") => {
-                        match serde_json::from_str::<DockerDeployRequest>(body) {
-                            Ok(dr) => {
-                                if !matches!(
-                                    dr.template.as_str(),
-                                    "jellyfin" | "homeassistant" | "ollama" | "syncthing"
-                                ) {
-                                    ("400 Bad Request", "text/plain", "Unsupported template".to_string())
-                                } else {
-                                    let cmd = format!("sudo /usr/local/bin/cyangrid-docker-deploy {}", dr.template);
-                                    match run_shell_on_target(&dr.target_addr, cmd, &local_ref).await {
-                                        Ok(out) => {
-                                            push_log(
-                                                &logs_ref,
-                                                format!("Deployed {} on {}", dr.template, dr.target_addr),
-                                            );
-                                            ("200 OK", "text/plain", out)
-                                        }
-                                        Err(e) => ("400 Bad Request", "text/plain", e),
-                                    }
-                                }
-                            }
-                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
-                        }
-                    }
-                    ("POST", "/api/pool") => match serde_json::from_str::<CyanGridSettings>(body) {
-                        Ok(new_cfg) => {
-                            let clean = new_cfg.normalized();
-                            let _ = save_settings(&clean);
-                            let mut msgs = Vec::new();
-                            match mount_mergerfs_pool(&clean) {
-                                Ok(m) => msgs.push(m),
-                                Err(e) => msgs.push(format!("mergerfs: {e}")),
-                            }
-                            match write_snapraid_config(&clean) {
-                                Ok(m) => msgs.push(m),
-                                Err(e) => msgs.push(format!("snapraid: {e}")),
-                            }
-                            let joined = msgs.join(" | ");
-                            push_log(&logs_ref, joined.clone());
-                            ("200 OK", "text/plain", joined)
-                        }
+                            Err(e) => ("400 Bad Request", "text/plain", e),
+                        },
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     },
-                    ("POST", "/api/snapraid/sync") => match run_snapraid_cmd("sync") {
-                        Ok(msg) => {
-                            push_log(&logs_ref, "SnapRAID sync completed".to_string());
-                            ("200 OK", "text/plain", msg)
-                        }
-                        Err(err) => {
-                            push_log(&logs_ref, format!("SnapRAID sync error: {err}"));
-                            ("400 Bad Request", "text/plain", err)
-                        }
-                    },
-                    ("GET", "/api/snapraid/status") => match run_snapraid_cmd("status") {
-                        Ok(msg) => ("200 OK", "text/plain", msg),
-                        Err(err) => ("400 Bad Request", "text/plain", err),
-                    },
-                    ("POST", "/api/link") => match fetch_peer_manifest(body, "tcp").await {
-                        Ok(m) => {
-                            let id = m.node_id.clone();
-                            peers_ref.lock().unwrap().insert(m.addr.clone(), m);
-                            let msg = format!("Linked peer {id} ({body})");
-                            push_log(&logs_ref, msg.clone());
-                            ("200 OK", "text/plain", msg)
-                        }
-                        Err(e) => ("400 Bad Request", "text/plain", e),
-                    },
-                    ("POST", "/api/clear-peers") => {
-                        peers_ref.lock().unwrap().clear();
-                        let msg = "Cleared connected peers list".to_string();
-                        push_log(&logs_ref, msg.clone());
-                        ("200 OK", "text/plain", msg)
-                    }
-                    ("POST", "/api/update-cluster") => {
-                        let peer_list: Vec<NodeManifest> =
-                            peers_ref.lock().unwrap().values().cloned().collect();
-                        let task = ComputeTask {
-                            task_id: format!("ota-{}", &Uuid::new_v4().to_string()[..8]),
-                            kind: TaskKind::ShellCommand {
-                                cmd: "sudo /usr/local/bin/cyangrid-update".to_string(),
-                                work_dir: None,
-                            },
-                            token: None,
-                        };
-                        let mut results = Vec::new();
-                        for p in peer_list {
-                            match send_task_to_peer(&p.addr, &task).await {
-                                Ok(r) => results.push(format!(
-                                    "{}: {}",
-                                    p.node_id,
-                                    r.output.unwrap_or_default()
-                                )),
-                                Err(e) => results.push(format!("{}: {e}", p.node_id)),
-                            }
-                        }
-                        let local_res = execute_task_local(task, &local_ref);
-                        results.push(format!("local: {}", local_res.output.unwrap_or_default()));
-                        let out = results.join("\n");
-                        push_log(&logs_ref, out.clone());
-                        ("200 OK", "text/plain", out)
-                    }
-                    ("POST", "/api/tasks") => match serde_json::from_str::<TaskRequest>(body) {
-                        Ok(tr) => {
-                            let kind = match tr.kind.as_str() {
-                                "cpu" => TaskKind::SumSquaresRange {
-                                    start: 0,
-                                    end: tr.end.unwrap_or(10_000_000),
-                                },
-                                "gpu" => TaskKind::GpuScaleAdd {
-                                    count: 65536,
-                                    scale: 3,
-                                    bias: 7,
-                                    gpu_index: None,
-                                },
-                                _ => TaskKind::ShellCommand {
-                                    cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
-                                    work_dir: tr.work_dir,
-                                },
-                            };
-                            let task = ComputeTask {
-                                task_id: format!("task-{}", &Uuid::new_v4().to_string()[..8]),
-                                kind,
-                                token: None,
-                            };
-                            let local_m = local_ref.lock().unwrap().clone();
-                            let peer_list: Vec<NodeManifest> =
-                                peers_ref.lock().unwrap().values().cloned().collect();
-
-                            let target_node = pick_least_busy_node(&local_m, &peer_list);
-                            let res = if tr.target == "all" {
-                                let mut out = Vec::new();
-                                let lr = execute_task_local(task.clone(), &local_ref);
-                                out.push(format!(
-                                    "{}: {}",
-                                    lr.node_id,
-                                    lr.output.unwrap_or_else(|| lr.value.to_string())
-                                ));
-                                for p in peer_list {
-                                    if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
-                                        out.push(format!(
-                                            "{}: {}",
-                                            pr.node_id,
-                                            pr.output.unwrap_or_else(|| pr.value.to_string())
-                                        ));
-                                    }
-                                }
-                                out.join("\n")
-                            } else if target_node.addr == local_m.addr {
-                                let lr = execute_task_local(task, &local_ref);
-                                format!(
-                                    "{}: {}",
-                                    lr.node_id,
-                                    lr.output.unwrap_or_else(|| lr.value.to_string())
-                                )
-                            } else {
-                                match send_task_to_peer(&target_node.addr, &task).await {
-                                    Ok(pr) => format!(
-                                        "{}: {}",
-                                        pr.node_id,
-                                        pr.output.unwrap_or_else(|| pr.value.to_string())
-                                    ),
-                                    Err(e) => e,
-                                }
-                            };
-                            push_log(&logs_ref, res.clone());
-                            ("200 OK", "text/plain", res)
-                        }
-                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid task JSON: {e}")),
-                    },
-                    _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
-                };
-
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(resp_body.as_bytes()).await;
-            });
-        }
-    }
-}
+                    ("POST", "/api/wol
