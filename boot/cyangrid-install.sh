@@ -23,12 +23,17 @@ if command -v apt-get >/dev/null 2>&1; then
     mergerfs \
     snapraid \
     smartmontools \
+    hdparm \
+    rsync \
+    samba \
     nfs-kernel-server \
     nfs-common \
     iproute2 \
     iputils-ping \
     whiptail \
     python3
+else
+  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, hdparm, rsync, samba, and NFS are installed."
 fi
 
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
@@ -67,12 +72,16 @@ for pair in \
   "boot/cyangrid-update.sh:/usr/local/bin/cyangrid-update:0755" \
   "boot/cyangrid-automount.sh:/usr/local/bin/cyangrid-automount:0755" \
   "boot/cyangrid-snapraid-sync.sh:/usr/local/bin/cyangrid-snapraid-sync:0755" \
+  "boot/cyangrid-smb-setup.sh:/usr/local/bin/cyangrid-smb-setup:0755" \
+  "boot/cyangrid-cache-mover.sh:/usr/local/bin/cyangrid-cache-mover:0755" \
   "boot/cyangrid.service:/etc/systemd/system/cyangrid.service:0644" \
   "boot/cyangrid-hotkey.service:/etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:/etc/systemd/system/cyangrid-storage.service:0644" \
   "boot/cyangrid-automount.service:/etc/systemd/system/cyangrid-automount.service:0644" \
   "boot/cyangrid-snapraid.service:/etc/systemd/system/cyangrid-snapraid.service:0644" \
   "boot/cyangrid-snapraid.timer:/etc/systemd/system/cyangrid-snapraid.timer:0644" \
+  "boot/cyangrid-cache-mover.service:/etc/systemd/system/cyangrid-cache-mover.service:0644" \
+  "boot/cyangrid-cache-mover.timer:/etc/systemd/system/cyangrid-cache-mover.timer:0644" \
   "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
 do
   SRC="${pair%%:*}"
@@ -84,7 +93,7 @@ do
   fi
 done
 
-echo "[5/6] Configuring FUSE and default CyanGrid settings..."
+echo "[5/6] Configuring FUSE, Samba, and default CyanGrid settings..."
 if [ -f /etc/fuse.conf ]; then
   sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
   if ! grep -q '^user_allow_other' /etc/fuse.conf; then
@@ -118,7 +127,11 @@ if [ ! -f "$CFG_FILE" ]; then
 EOF
 fi
 
-echo "[6/6] Enabling systemd services..."
+echo "[6/6] Enabling systemd services and SMB share..."
+if [ -x /usr/local/bin/cyangrid-smb-setup ]; then
+  sudo /usr/local/bin/cyangrid-smb-setup || true
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl daemon-reload
   sudo systemctl enable --now nfs-server || true
@@ -126,6 +139,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl enable --now cyangrid.service || true
   sudo systemctl enable --now cyangrid-storage.service || true
   sudo systemctl enable --now cyangrid-snapraid.timer || true
+  sudo systemctl enable --now cyangrid-cache-mover.timer || true
 fi
 
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -135,8 +149,9 @@ echo "========================================================"
 echo "  CyanGrid Installation Complete!"
 echo "========================================================"
 echo "  Web Console    : http://${IP_ADDR}:7422"
+echo "  Node Settings  : http://${IP_ADDR}:7422/settings"
+echo "  SMB Share      : \\\\${IP_ADDR}\\cluster"
 echo "  Local Pool     : /mnt/cyangrid/pool"
 echo "  Cluster Drive  : /mnt/cyangrid/cluster"
-echo "  Config File    : ${CFG_FILE}"
 echo "  OTA Updater    : sudo cyangrid-update"
 echo "========================================================"
