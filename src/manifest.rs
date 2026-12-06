@@ -18,6 +18,10 @@ pub struct DriveInfo {
     pub health: String, // "healthy", "warning", "failing", "unknown"
     pub temp_c: Option<i32>,
     pub power_on_hours: Option<u64>,
+    #[serde(default)]
+    pub reallocated_sectors: Option<u64>,
+    #[serde(default)]
+    pub aging: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,4 +99,15 @@ pub struct TaskResult {
     pub manifest_json: Option<String>,
     #[serde(default)]
     pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub job_id: String,
+    pub kind: String,
+    pub status: String, // "running", "completed", "failed"
+    pub nodes_used: Vec<String>,
+    pub failovers: u32,
+    pub duration_ms: u64,
+    pub summary: String,
 }
