@@ -352,7 +352,8 @@ pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Failed to run smartctl: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output_stdout(&out));
+    let raw = output_stdout(&out);
+    let stdout = String::from_utf8_lossy(&raw);
     Ok(format!("Started SMART {mode} test on {device}:\n{}", stdout.trim()))
 }
 
