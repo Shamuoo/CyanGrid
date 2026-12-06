@@ -5,7 +5,7 @@ mod settings;
 mod web;
 mod worker;
 
-use crate::manifest::NodeManifest;
+use crate::manifest::{JobRecord, NodeManifest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -35,6 +35,7 @@ async fn main() {
     let local = Arc::new(Mutex::new(manifest));
     let peers: Arc<Mutex<HashMap<String, NodeManifest>>> = Arc::new(Mutex::new(HashMap::new()));
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let jobs: Arc<Mutex<Vec<JobRecord>>> = Arc::new(Mutex::new(Vec::new()));
 
     // Background live telemetry refresher (every 3s; S.M.A.R.T. cached 60s)
     let local_bg = Arc::clone(&local);
@@ -48,22 +49,23 @@ async fn main() {
         }
     });
 
-    // TCP Task Listener
     let listener = TcpListener::bind(format!("0.0.0.0:{task_port}"))
         .await
         .expect("Failed to bind CyanGrid task port");
     tokio::spawn(worker::serve_task_listener(listener, Arc::clone(&local)));
 
-    // UDP Discovery & Heartbeat Pruner
-    tokio::spawn(net::start_udp_discovery(Arc::clone(&local), Arc::clone(&peers)));
+    tokio::spawn(net::start_udp_discovery(
+        Arc::clone(&local),
+        Arc::clone(&peers),
+    ));
     tokio::spawn(net::start_heartbeat_pruner(Arc::clone(&peers)));
 
-    // Web Console
     tokio::spawn(web::start_web_server(
         web_port,
         Arc::clone(&local),
         Arc::clone(&peers),
         Arc::clone(&logs),
+        Arc::clone(&jobs),
     ));
 
     let _ = tokio::signal::ctrl_c().await;
