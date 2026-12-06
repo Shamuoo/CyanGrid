@@ -59,7 +59,7 @@ elif [ "$TARGET_ARCH" = "arm64" ]; then
   BIN_PATH="$REPO_DIR/target/$RUST_TARGET/release/cyangrid"
 else
   # Cross-compile for i386 inside a native 64-bit Debian 12 (Bookworm) container
-  # to match Bookworm glibc without hitting 32-bit container syscall (ENOSYS) bugs
+  # to match Bookworm glibc without hitting 32-bit container syscall bugs
   docker run --rm \
     -v "$REPO_DIR:/src" -w /src \
     rust:1-bookworm \
@@ -77,7 +77,6 @@ fi
 
 if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo debootstrap --arch=arm64 --foreign --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
-  # Copy static binary only on older hosts; Ubuntu 26.04+ qemu-user-binfmt handles chroot via kernel fix-binary flag
   if command -v qemu-aarch64-static >/dev/null 2>&1; then
     sudo cp "$(command -v qemu-aarch64-static)" "$ROOTFS_DIR/usr/bin/"
   fi
@@ -96,10 +95,22 @@ for pair in \
   "boot/cyangrid-cluster-storage.sh:usr/local/bin/cyangrid-cluster-storage:0755" \
   "boot/cyangrid-run.sh:usr/local/bin/cyangrid-run:0755" \
   "boot/cyangrid-install.sh:usr/local/bin/cyangrid-install:0755" \
+  "boot/cyangrid-update.sh:usr/local/bin/cyangrid-update:0755" \
+  "boot/cyangrid-automount.sh:usr/local/bin/cyangrid-automount:0755" \
+  "boot/cyangrid-snapraid-sync.sh:usr/local/bin/cyangrid-snapraid-sync:0755" \
+  "boot/cyangrid-smb-setup.sh:usr/local/bin/cyangrid-smb-setup:0755" \
+  "boot/cyangrid-cache-mover.sh:usr/local/bin/cyangrid-cache-mover:0755" \
+  "boot/cyangrid-time-sync.sh:usr/local/bin/cyangrid-time-sync:0755" \
   "boot/cyangrid-hotkey.service:etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/10-cyangrid-eth.network:etc/systemd/network/10-cyangrid-eth.network:0644" \
   "boot/cyangrid.service:etc/systemd/system/cyangrid.service:0644" \
-  "boot/cyangrid-storage.service:etc/systemd/system/cyangrid-storage.service:0644"
+  "boot/cyangrid-storage.service:etc/systemd/system/cyangrid-storage.service:0644" \
+  "boot/cyangrid-automount.service:etc/systemd/system/cyangrid-automount.service:0644" \
+  "boot/cyangrid-snapraid.service:etc/systemd/system/cyangrid-snapraid.service:0644" \
+  "boot/cyangrid-snapraid.timer:etc/systemd/system/cyangrid-snapraid.timer:0644" \
+  "boot/cyangrid-cache-mover.service:etc/systemd/system/cyangrid-cache-mover.service:0644" \
+  "boot/cyangrid-cache-mover.timer:etc/systemd/system/cyangrid-cache-mover.timer:0644" \
+  "boot/cyangrid-time-sync.service:etc/systemd/system/cyangrid-time-sync.service:0644"
 do
   SRC="${pair%%:*}"; REST="${pair#*:}"; DST="${REST%%:*}"; MODE="${REST#*:}"
   if [ -f "$REPO_DIR/$SRC" ]; then
@@ -115,19 +126,38 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "cyangrid-${EDITION}-${TARGET_ARCH}" > /etc/hostname
 
+# Enable non-free-firmware for legacy Realtek/3Com/Broadcom NICs and PCI controllers
+sed -i 's/main$/main contrib non-free-firmware/' /etc/apt/sources.list || true
+
 apt-get update
 apt-get install -y --no-install-recommends \
-  ${KERNEL_PKG} live-boot systemd systemd-sysv dbus firmware-linux-free \
+  ${KERNEL_PKG} live-boot systemd systemd-sysv dbus \
+  firmware-linux-free firmware-realtek firmware-misc-nonfree \
   ca-certificates curl libvulkan1 mesa-vulkan-drivers libudev1 \
-  fuse3 mergerfs iproute2 iputils-ping whiptail python3 \
+  fuse3 mergerfs snapraid smartmontools hdparm rsync samba \
+  zram-tools systemd-timesyncd \
+  iproute2 iputils-ping whiptail python3 \
   nfs-kernel-server nfs-common parted dosfstools e2fsprogs squashfs-tools grub2-common ${CHROOT_GRUB_PKG}
 
-mkdir -p /etc/cyangrid /mnt/cyangrid/pool /mnt/cyangrid/cache /mnt/cyangrid/cluster
+mkdir -p /etc/cyangrid /var/lib/cyangrid /mnt/disks /mnt/cyangrid/pool /mnt/cyangrid/cache /mnt/cyangrid/cluster /mnt/cyangrid/peers
 if [ -f /etc/fuse.conf ]; then
   sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
 else
   echo "user_allow_other" > /etc/fuse.conf
 fi
+
+# Configure zram compressed RAM swap (50% of RAM, lz4 for low CPU overhead on vintage chips)
+cat > /etc/default/zramswap <<'ZRAM'
+ALGO=lz4
+PERCENT=50
+PRIORITY=100
+ZRAM
+
+cat > /etc/sysctl.d/99-cyangrid-zram.conf <<'SYSCTL'
+vm.swappiness=100
+vm.page-cluster=0
+vm.vfs_cache_pressure=50
+SYSCTL
 
 if [ "${EDITION}" = "terminal" ]; then
   DEFAULT_CAP=70
@@ -140,6 +170,8 @@ cat > /etc/cyangrid/cyangrid-config.json <<CFG
   "node_name": "cyangrid-${EDITION}-${TARGET_ARCH}",
   "node_role": "${EDITION}",
   "cluster_token": "",
+  "github_repo": "",
+  "github_token": "",
   "resource_cap_pct": \${DEFAULT_CAP},
   "task_port": 7421,
   "web_port": 7422,
@@ -152,6 +184,10 @@ cat > /etc/cyangrid/cyangrid-config.json <<CFG
   "disks": []
 }
 CFG
+
+if [ -x /usr/local/bin/cyangrid-smb-setup ]; then
+  /usr/local/bin/cyangrid-smb-setup || true
+fi
 
 if [ "${EDITION}" = "terminal" ]; then
   apt-get install -y --no-install-recommends \
@@ -230,10 +266,16 @@ PROFILE
 fi
 
 systemctl enable systemd-networkd || true
+systemctl enable zramswap || true
+systemctl enable systemd-timesyncd || true
+systemctl enable cyangrid-time-sync.service || true
+systemctl enable cyangrid-automount.service || true
 systemctl enable cyangrid.service || true
 systemctl enable cyangrid-hotkey.service || true
 systemctl enable nfs-server || true
 systemctl enable cyangrid-storage.service || true
+systemctl enable cyangrid-snapraid.timer || true
+systemctl enable cyangrid-cache-mover.timer || true
 
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/*
@@ -255,12 +297,17 @@ cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 set default=0
 set timeout=5
 
-menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH})" {
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Standard Boot" {
     linux /live/vmlinuz boot=live quiet
     initrd /live/initrd.img
 }
 
-menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH} — Verbose Debug)" {
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Safe Mode (Vintage BIOS / AGP / Non-PAE)" {
+    linux /live/vmlinuz boot=live nomodeset acpi=off noapic forcepae
+    initrd /live/initrd.img
+}
+
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Verbose Debug" {
     linux /live/vmlinuz boot=live
     initrd /live/initrd.img
 }
