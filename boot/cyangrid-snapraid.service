@@ -1,0 +1,8 @@
+[Unit]
+Description=CyanGrid Local SnapRAID Parity Sync & Scrub
+
+[Service]
+Type=oneshot
+ConditionPathExists=/etc/snapraid.conf
+ExecStart=/usr/bin/snapraid sync
+ExecStartPost=/usr/bin/snapraid scrub -p 8 -o 7
