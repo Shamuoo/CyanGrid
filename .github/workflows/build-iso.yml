@@ -14,7 +14,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-iso:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository with full tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version & create release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --tags --force
+          LATEST_TAG=$(git tag --list '*.*.*v' --sort=-v:refname | head -n 1)
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_TAG="0.1.0v"
+          else
+            VER="${LATEST_TAG%v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            if echo "$COMMIT_MSG" | grep -qi '\[major\]'; then
+              MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
+            elif echo "$COMMIT_MSG" | grep -qi '\[minor\]'; then
+              MINOR=$((MINOR + 1)); PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+            NEXT_TAG="${MAJOR}.${MINOR}.${PATCH}v"
+          fi
+
+          gh release create "$NEXT_TAG" \
+            --title "CyanGrid OS ${NEXT_TAG}" \
+            --generate-notes
+
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-and-upload:
+    needs: prepare-release
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -52,20 +92,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config debootstrap squashfs-tools xorriso mtools \
+            build-essential pkg-config libvulkan-dev libudev-dev \
+            debootstrap squashfs-tools xorriso mtools \
             ${{ matrix.grub_pkgs }} ${{ matrix.extra_pkgs }}
 
       - name: Build bootable cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
         run: |
           chmod +x build-iso.sh
           ./build-iso.sh "${{ matrix.arch }}" "${{ matrix.edition }}"
-
-      - name: Upload cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
-        uses: actions/upload-artifact@v4
-        with:
-          name: cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
-          path: cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
-          retention-days: 14
+          sha256sum "cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso" > "cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso.sha256"
 
       - name: Package OTA update bundle (node editions)
         if: matrix.edition == 'node'
@@ -84,63 +119,18 @@ jobs:
           cp boot/cyangrid-smb-setup.sh ota-pkg/cyangrid-smb-setup || true
           cp boot/cyangrid-cache-mover.sh ota-pkg/cyangrid-cache-mover || true
           cp boot/cyangrid-time-sync.sh ota-pkg/cyangrid-time-sync || true
-          tar -czf cyangrid-update-${{ matrix.arch }}.tar.gz -C ota-pkg .
+          tar -czf "cyangrid-update-${{ matrix.arch }}.tar.gz" -C ota-pkg .
 
-      - name: Upload OTA update bundle
-        if: matrix.edition == 'node'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cyangrid-update-${{ matrix.arch }}.tar.gz
-          path: cyangrid-update-${{ matrix.arch }}.tar.gz
-          retention-days: 14
-
-  release:
-    needs: build-iso
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository with full tag history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Calculate next version number (0.1.0v format)
-        id: version
+      - name: Upload directly to GitHub Release (0 MB Actions storage)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --tags --force
-          LATEST_TAG=$(git tag --list '*.*.*v' --sort=-v:refname | head -n 1)
-          COMMIT_MSG=$(git log -1 --pretty=%B)
-          if [ -z "$LATEST_TAG" ]; then
-            NEXT_TAG="0.1.0v"
-          else
-            VER="${LATEST_TAG%v}"
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
-            if echo "$COMMIT_MSG" | grep -qi '\[major\]'; then
-              MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
-            elif echo "$COMMIT_MSG" | grep -qi '\[minor\]'; then
-              MINOR=$((MINOR + 1)); PATCH=0
-            else
-              PATCH=$((PATCH + 1))
-            fi
-            NEXT_TAG="${MAJOR}.${MINOR}.${PATCH}v"
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          FILES=(
+            "cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso"
+            "cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso.sha256"
+          )
+          if [ "${{ matrix.edition }}" = "node" ]; then
+            FILES+=("cyangrid-update-${{ matrix.arch }}.tar.gz")
           fi
-          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Next release version: ${NEXT_TAG}"
-
-      - name: Download all built ISOs and OTA bundles
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate SHA256 checksums
-        run: |
-          cd dist
-          sha256sum *.iso *.tar.gz > SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: CyanGrid OS ${{ steps.version.outputs.tag }}
-          generate_release_notes: true
-          files: dist/*
+          gh release upload "$TAG" "${FILES[@]}" --clobber
