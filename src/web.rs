@@ -1,10 +1,13 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
+use crate::manifest::{ComputeTask, JobRecord, NodeManifest, TaskKind};
 use crate::settings::{
-    evacuate_drive, format_drive_ext4, load_settings, mount_mergerfs_pool, run_smart_test,
-    run_snapraid_cmd, save_settings, set_disk_spindown, write_snapraid_config, CyanGridSettings,
+    evacuate_drive, format_drive_ext4, hdparm_spindown_code, load_settings, mount_mergerfs_pool,
+    run_smart_test, run_snapraid_cmd, run_snapraid_fix, sanitize_label, save_settings,
+    set_disk_spindown, validate_block_device, validate_disk_mount, write_snapraid_config,
+    CyanGridSettings,
 };
 use crate::worker::{
-    execute_task_local, fetch_peer_manifest, pick_least_busy_node, send_task_to_peer,
+    dispatch_weighted_cpu_job, execute_task_local, fetch_peer_manifest, pick_least_busy_node,
+    send_task_to_peer,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -28,26 +31,39 @@ struct PeerAddrRequest {
 }
 
 #[derive(Deserialize)]
+struct SnapraidFixRequest {
+    disk: String,
+}
+
+#[derive(Deserialize)]
 struct FormatDiskRequest {
     device: String,
     label: String,
+    #[serde(default)]
+    node_addr: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct EvacuateDiskRequest {
     mount_path: String,
+    #[serde(default)]
+    node_addr: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SmartTestRequest {
     device: String,
     mode: String,
+    #[serde(default)]
+    node_addr: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SpindownRequest {
     device: String,
     minutes: u16,
+    #[serde(default)]
+    node_addr: Option<String>,
 }
 
 fn push_log(logs: &Arc<Mutex<Vec<String>>>, msg: String) {
@@ -57,6 +73,33 @@ fn push_log(logs: &Arc<Mutex<Vec<String>>>, msg: String) {
             let excess = g.len() - 80;
             g.drain(0..excess);
         }
+    }
+}
+
+fn push_job(jobs: &Arc<Mutex<Vec<JobRecord>>>, rec: JobRecord) {
+    if let Ok(mut g) = jobs.lock() {
+        g.insert(0, rec);
+        if g.len() > 40 {
+            g.truncate(40);
+        }
+    }
+}
+
+async fn run_remote_shell(addr: &str, cmd: String) -> Result<String, String> {
+    let task = ComputeTask {
+        task_id: format!("disk-{}", &Uuid::new_v4().to_string()[..8]),
+        kind: TaskKind::ShellCommand {
+            cmd,
+            work_dir: None,
+        },
+        token: None,
+    };
+    let res = send_task_to_peer(addr, &task).await?;
+    let out = res.output.unwrap_or_default();
+    if res.value == 0 {
+        Ok(format!("[{}] {}", res.node_id, out))
+    } else {
+        Err(format!("[{}] failed (code {}): {}", res.node_id, res.value, out))
     }
 }
 
@@ -157,21 +200,24 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     body { font-family: system-ui, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 20px; }
     h1 { color: #38bdf8; margin: 0; }
     h2 { color: #e2e8f0; font-size: 1.05rem; margin-top: 0; }
-    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
     .topbar a { color: #38bdf8; text-decoration: none; font-weight: 600; background: #1e293b; border: 1px solid #334155; padding: 8px 12px; border-radius: 6px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .layout-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 8px 14px; margin-bottom: 16px; font-size: 0.84rem; color: #cbd5e1; }
+    .layout-bar label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 18px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 18px; }
     .big { font-size: 1.5rem; font-weight: 700; color: #38bdf8; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; }
     button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
     button:hover { background: #0369a1; }
-    button.mini { padding: 4px 8px; font-size: 0.76rem; background: #334155; border-color: #475569; }
+    button.mini { padding: 4px 8px; font-size: 0.75rem; background: #334155; border-color: #475569; }
     button.mini:hover { background: #475569; }
     button.warn { background: #b45309; border-color: #b45309; }
     button.danger { background: #991b1b; border-color: #991b1b; }
     .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; background: #065f46; color: #6ee7b7; }
     .badge.drain { background: #78350f; color: #fde68a; }
+    .badge.aging { background: #78350f; color: #fbbf24; margin-left: 6px; }
     .codebox { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, monospace; font-size: 0.84rem; color: #38bdf8; flex: 1; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
     th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; vertical-align: middle; }
@@ -185,6 +231,17 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <a href="/settings">⚙ Node & GitHub OTA Settings</a>
   </div>
 
+  <div class="layout-bar">
+    <b>Panels:</b>
+    <label><input type="checkbox" data-sec="sec-join" checked onchange="saveLayout()"> Join & OTA</label>
+    <label><input type="checkbox" data-sec="sec-devices" checked onchange="saveLayout()"> Devices</label>
+    <label><input type="checkbox" data-sec="sec-rack" checked onchange="saveLayout()"> Drive Rack</label>
+    <label><input type="checkbox" data-sec="sec-pool" checked onchange="saveLayout()"> Storage & Parity</label>
+    <label><input type="checkbox" data-sec="sec-jobs" checked onchange="saveLayout()"> Job Queue</label>
+    <label><input type="checkbox" data-sec="sec-tasks" checked onchange="saveLayout()"> Run Tasks</label>
+    <label><input type="checkbox" data-sec="sec-logs" checked onchange="saveLayout()"> Logs</label>
+  </div>
+
   <div class="grid">
     <div class="card"><div>Total Nodes</div><div class="big" id="tot-nodes">1</div></div>
     <div class="card"><div>Combined CPU Cores</div><div class="big" id="tot-cores">0</div></div>
@@ -192,8 +249,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <div class="card"><div>Combined Free Storage</div><div class="big" id="tot-storage">0 GB</div></div>
   </div>
 
-  <div class="card">
-    <h2>Join / Add Device to Cluster</h2>
+  <div class="card" id="sec-join">
+    <h2>Join / Add Device & Cluster Updates</h2>
     <div class="row">
       <div class="codebox" id="join-cmd">Loading join command...</div>
       <button onclick="copyJoinCmd()">Copy Join Command</button>
@@ -206,7 +263,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="sec-devices">
     <h2>Connected Devices</h2>
     <table>
       <thead>
@@ -225,15 +282,21 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     </table>
   </div>
 
-  <div class="card">
-    <h2>Cluster Drive Rack & Health (<span id="drive-count">0</span> drives)</h2>
-    <div id="drive-rack" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;"></div>
+  <div class="card" id="sec-rack">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <h2 style="margin:0;">Cluster Drive Rack & Health (<span id="drive-count">0</span> drives)</h2>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button class="mini" id="filter-all-btn" onclick="setDriveFilter(false)">All Drives</button>
+        <button class="mini warn" id="filter-warn-btn" onclick="setDriveFilter(true)">Warnings & Aging Only</button>
+      </div>
+    </div>
+    <div id="drive-rack" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;"></div>
   </div>
 
-  <div class="card">
+  <div class="card" id="sec-pool">
     <h2>Local Storage Pool (mergerfs) & Parity (SnapRAID)</h2>
     <div class="row">
-      <input id="disk-path" type="text" placeholder="Mount path (e.g. /mnt/disks/disk1)" style="width:260px" />
+      <input id="disk-path" type="text" placeholder="Mount path (e.g. /mnt/disks/disk1)" style="width:250px" />
       <select id="disk-role">
         <option value="pool">Data Pool (mergerfs + SnapRAID)</option>
         <option value="parity">Parity Disk (SnapRAID only)</option>
@@ -241,30 +304,49 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         <option value="ignore">Ignore</option>
       </select>
       <button onclick="addDisk()">Add Disk & Apply</button>
-      <button onclick="snapraidAction('sync')">Run SnapRAID Sync</button>
+      <button onclick="snapraidAction('sync')">SnapRAID Sync</button>
       <button onclick="snapraidAction('status')">SnapRAID Status</button>
+      <button class="warn" onclick="snapraidFix()">Rebuild Failed Disk (fix)</button>
     </div>
     <div id="disk-list" style="font-size:0.85rem;color:#94a3b8;"></div>
   </div>
 
-  <div class="card">
+  <div class="card" id="sec-jobs">
+    <h2>Weighted Compute Job Queue</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Job ID</th>
+          <th>Workload</th>
+          <th>Node Share</th>
+          <th>Failovers</th>
+          <th>Time</th>
+          <th>Result</th>
+        </tr>
+      </thead>
+      <tbody id="jobs-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="sec-tasks">
     <h2>Run Cluster Task</h2>
     <div class="row">
       <select id="task-kind">
+        <option value="cpu">Weighted CPU Compute (Auto-Split + Failover)</option>
         <option value="shell">Linux Command</option>
-        <option value="cpu">CPU Compute</option>
         <option value="gpu">GPU Compute</option>
       </select>
       <select id="task-target">
-        <option value="auto">Auto (Least Busy Node)</option>
+        <option value="auto">Auto (Weighted / Least Busy)</option>
         <option value="all">All Connected Nodes</option>
       </select>
-      <input id="task-cmd" type="text" placeholder="Command (e.g. df -h /mnt/cyangrid/cluster)" style="flex:1;min-width:220px" />
+      <input id="task-end" type="number" value="10000000" style="width:130px" title="CPU Range End" />
+      <input id="task-cmd" type="text" placeholder="Command (for shell mode)" style="flex:1;min-width:180px" />
       <button onclick="submitTask()">Run</button>
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="sec-logs">
     <h2>Logs</h2>
     <pre id="logs"></pre>
   </div>
@@ -274,6 +356,35 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <script>
     let currentSettings = null;
     let lastJoinCmd = '';
+    let showWarningsOnly = false;
+
+    function loadLayout() {
+      try {
+        const saved = JSON.parse(localStorage.getItem('cyangrid_layout') || '{}');
+        document.querySelectorAll('.layout-bar input[data-sec]').forEach(cb => {
+          const sec = cb.dataset.sec;
+          if (saved[sec] === false) cb.checked = false;
+          const el = document.getElementById(sec);
+          if (el) el.style.display = cb.checked ? '' : 'none';
+        });
+      } catch (_) {}
+    }
+
+    function saveLayout() {
+      const state = {};
+      document.querySelectorAll('.layout-bar input[data-sec]').forEach(cb => {
+        const sec = cb.dataset.sec;
+        state[sec] = cb.checked;
+        const el = document.getElementById(sec);
+        if (el) el.style.display = cb.checked ? '' : 'none';
+      });
+      localStorage.setItem('cyangrid_layout', JSON.stringify(state));
+    }
+
+    function setDriveFilter(warnOnly) {
+      showWarningsOnly = warnOnly;
+      refresh();
+    }
 
     async function refresh() {
       const [statusRes, settingsRes, joinRes] = await Promise.all([
@@ -294,7 +405,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       const storageGb = Math.round(allDevices.reduce((a, d) => a + (d.storage_free_mb || 0), 0) / 1024);
       document.getElementById('tot-storage').textContent = storageGb + ' GB';
 
-      // Render Connected Devices Table
+      // Connected Devices Table
       const tbody = document.getElementById('nodes-body');
       tbody.innerHTML = allDevices.map(d => {
         const isLocal = d.node_id === data.local.node_id;
@@ -323,22 +434,25 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           </tr>`;
       }).join('');
 
-      // Render Visual Drive Rack
+      // Cluster Drive Rack (Remote actions enabled for ALL nodes)
       const rack = document.getElementById('drive-rack');
       rack.innerHTML = '';
       let totalDrives = 0;
 
       for (const node of allDevices) {
-        const isLocal = node.node_id === data.local.node_id;
-        const drives = Array.isArray(node.drives) ? node.drives : [];
+        const rawDrives = Array.isArray(node.drives) ? node.drives : [];
+        const drives = showWarningsOnly
+          ? rawDrives.filter(dr => dr.aging || dr.health === 'warning' || dr.health === 'failing')
+          : rawDrives;
         totalDrives += drives.length;
+
         const locLabel = node.location ? ` — ${node.location}` : '';
         const box = document.createElement('div');
         box.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;';
         box.innerHTML = `<div style="font-weight:700;color:#38bdf8;margin-bottom:8px;">${node.node_id}${locLabel} <span style="color:#64748b;font-weight:400;">(${node.arch})</span></div>`;
 
         if (!drives.length) {
-          box.innerHTML += '<div style="color:#64748b;font-size:0.82rem;">No drives reported</div>';
+          box.innerHTML += `<div style="color:#64748b;font-size:0.82rem;">${showWarningsOnly ? 'No aging/warning drives' : 'No drives reported'}</div>`;
         } else {
           for (const dr of drives) {
             const color = dr.health === 'failing' ? '#ef4444'
@@ -347,22 +461,24 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
                         : '#10b981';
             const temp = dr.temp_c != null ? `${dr.temp_c}°C` : '—';
             const hrs = dr.power_on_hours != null ? `${dr.power_on_hours.toLocaleString()}h` : '—';
-            const actions = isLocal ? `
+            const realloc = dr.reallocated_sectors > 0 ? ` • ${dr.reallocated_sectors} bad sec` : '';
+            const agingBadge = dr.aging ? '<span class="badge aging">AGING</span>' : '';
+            const actions = `
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
-                <button class="mini" onclick="smartTest('${dr.device}','short')">SMART Short</button>
-                <button class="mini" onclick="spindown('${dr.device}',20)">Spin-Down 20m</button>
+                <button class="mini" onclick="smartTest('${node.addr}','${dr.device}','short')">SMART Short</button>
+                <button class="mini" onclick="spindown('${node.addr}','${dr.device}',20)">Spin-Down 20m</button>
                 ${dr.mount_path && dr.mount_path.startsWith('/mnt/disks/')
-                  ? `<button class="mini warn" onclick="evacuateDrive('${dr.mount_path}')">Evacuate</button>`
-                  : (!dr.mount_path ? `<button class="mini warn" onclick="formatDrive('${dr.device}')">Format ext4</button>` : '')}
-              </div>` : '';
+                  ? `<button class="mini warn" onclick="evacuateDrive('${node.addr}','${dr.mount_path}')">Evacuate</button>`
+                  : (!dr.mount_path ? `<button class="mini warn" onclick="formatDrive('${node.addr}','${dr.device}')">Format ext4</button>` : '')}
+              </div>`;
 
             box.innerHTML += `
               <div style="border-left:4px solid ${color};background:#1e293b;padding:8px 10px;border-radius:6px;margin-bottom:8px;font-size:0.82rem;">
-                <div style="display:flex;justify-content:space-between;">
-                  <b>${dr.device} (${dr.size_gb} GB)</b>
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span><b>${dr.device} (${dr.size_gb} GB)</b>${agingBadge}</span>
                   <span style="color:${color};font-weight:700;text-transform:uppercase;">${dr.role} • ${dr.health}</span>
                 </div>
-                <div style="color:#94a3b8;margin:3px 0;">${dr.model || 'Unknown'} • ${temp} • ${hrs}${dr.mount_path ? ' • ' + dr.mount_path : ''}</div>
+                <div style="color:#94a3b8;margin:3px 0;">${dr.model || 'Unknown'} • ${temp} • ${hrs}${realloc}${dr.mount_path ? ' • ' + dr.mount_path : ''}</div>
                 <div style="background:#0f172a;height:6px;border-radius:3px;overflow:hidden;">
                   <div style="background:${color};height:100%;width:${dr.used_pct || 0}%;"></div>
                 </div>
@@ -373,6 +489,22 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         rack.appendChild(box);
       }
       document.getElementById('drive-count').textContent = totalDrives;
+
+      // Job Queue Table
+      const jbody = document.getElementById('jobs-body');
+      const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      jbody.innerHTML = jobs.length
+        ? jobs.map(j => `
+            <tr>
+              <td><code>${j.job_id}</code></td>
+              <td>${j.kind}</td>
+              <td>${(j.nodes_used || []).join(', ')}</td>
+              <td>${j.failovers}</td>
+              <td>${j.duration_ms} ms</td>
+              <td>${j.summary}</td>
+            </tr>`).join('')
+        : '<tr><td colspan="6" style="color:#64748b;">No compute jobs run yet.</td></tr>';
+
       document.getElementById('disk-list').textContent =
         'Configured disks: ' + JSON.stringify(currentSettings.disks || []);
       document.getElementById('logs').textContent = (data.logs || []).join('\n');
@@ -409,42 +541,42 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       refresh();
     }
 
-    async function smartTest(device, mode) {
+    async function smartTest(node_addr, device, mode) {
       const r = await fetch('/api/disks/smart-test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device, mode })
+        body: JSON.stringify({ node_addr, device, mode })
       });
       alert(await r.text());
     }
 
-    async function spindown(device, minutes) {
+    async function spindown(node_addr, device, minutes) {
       const r = await fetch('/api/disks/spindown', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device, minutes })
+        body: JSON.stringify({ node_addr, device, minutes })
       });
       alert(await r.text());
     }
 
-    async function formatDrive(device) {
-      const label = prompt(`ERASE ALL DATA on ${device} and format as ext4?\nEnter disk label:`, 'cyangrid_disk');
+    async function formatDrive(node_addr, device) {
+      const label = prompt(`ERASE ALL DATA on ${device} (${node_addr}) and format as ext4?\nEnter disk label:`, 'cyangrid_disk');
       if (!label) return;
       const r = await fetch('/api/disks/format', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device, label })
+        body: JSON.stringify({ node_addr, device, label })
       });
       alert(await r.text());
       refresh();
     }
 
-    async function evacuateDrive(mount_path) {
-      if (!confirm(`Move all files off ${mount_path} into /mnt/cyangrid/cluster and unmount it?`)) return;
+    async function evacuateDrive(node_addr, mount_path) {
+      if (!confirm(`Move all files off ${mount_path} (${node_addr}) into /mnt/cyangrid/cluster and unmount it?`)) return;
       const r = await fetch('/api/disks/evacuate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mount_path })
+        body: JSON.stringify({ node_addr, mount_path })
       });
       alert(await r.text());
       refresh();
@@ -473,6 +605,18 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       refresh();
     }
 
+    async function snapraidFix() {
+      const disk = prompt('Enter SnapRAID data disk ID to rebuild from parity (e.g. d1, d2):', 'd1');
+      if (!disk) return;
+      const r = await fetch('/api/snapraid/fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disk })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
     async function linkPeer() {
       const addr = document.getElementById('peer-addr').value.trim();
       if (!addr) return;
@@ -492,6 +636,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       const payload = {
         kind: document.getElementById('task-kind').value,
         target: document.getElementById('task-target').value,
+        end: Number(document.getElementById('task-end').value || 10000000),
         cmd: document.getElementById('task-cmd').value.trim() || null
       };
       const r = await fetch('/api/tasks', {
@@ -503,6 +648,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       refresh();
     }
 
+    loadLayout();
     refresh();
     setInterval(refresh, 4000);
   </script>
@@ -514,6 +660,7 @@ pub async fn start_web_server(
     local: Arc<Mutex<NodeManifest>>,
     peers: Arc<Mutex<HashMap<String, NodeManifest>>>,
     logs: Arc<Mutex<Vec<String>>>,
+    jobs: Arc<Mutex<Vec<JobRecord>>>,
 ) {
     let listener = match TcpListener::bind(format!("0.0.0.0:{port}")).await {
         Ok(l) => l,
@@ -529,6 +676,7 @@ pub async fn start_web_server(
             let local_ref = Arc::clone(&local);
             let peers_ref = Arc::clone(&peers);
             let logs_ref = Arc::clone(&logs);
+            let jobs_ref = Arc::clone(&jobs);
 
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
@@ -570,10 +718,12 @@ pub async fn start_web_server(
                         let peer_list: Vec<NodeManifest> =
                             peers_ref.lock().unwrap().values().cloned().collect();
                         let log_list = logs_ref.lock().unwrap().clone();
+                        let job_list = jobs_ref.lock().unwrap().clone();
                         let json = serde_json::json!({
                             "local": local_m,
                             "peers": peer_list,
-                            "logs": log_list
+                            "logs": log_list,
+                            "jobs": job_list
                         });
                         ("200 OK", "application/json", json.to_string())
                     }
@@ -702,32 +852,116 @@ pub async fn start_web_server(
                         Ok(msg) => ("200 OK", "text/plain", msg),
                         Err(err) => ("400 Bad Request", "text/plain", err),
                     },
-                    ("POST", "/api/disks/format") => match serde_json::from_str::<FormatDiskRequest>(body) {
-                        Ok(req) => match format_drive_ext4(&req.device, &req.label) {
-                            Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
-                            Err(e) => ("400 Bad Request", "text/plain", e),
+                    ("POST", "/api/snapraid/fix") => match serde_json::from_str::<SnapraidFixRequest>(body) {
+                        Ok(req) => match run_snapraid_fix(&req.disk) {
+                            Ok(msg) => {
+                                push_log(&logs_ref, format!("SnapRAID fix {} completed", req.disk));
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(err) => {
+                                push_log(&logs_ref, format!("SnapRAID fix error: {err}"));
+                                ("400 Bad Request", "text/plain", err)
+                            }
                         },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/disks/format") => match serde_json::from_str::<FormatDiskRequest>(body) {
+                        Ok(req) => {
+                            let local_addr = local_ref.lock().unwrap().addr.clone();
+                            let remote_target = req.node_addr.filter(|a| !a.is_empty() && a != &local_addr);
+                            let res = if let Some(addr) = remote_target {
+                                match validate_block_device(&req.device) {
+                                    Ok(()) => {
+                                        let safe_label = sanitize_label(&req.label);
+                                        let cmd = format!(
+                                            "sudo mkfs.ext4 -F -L {} {} && sudo /usr/local/bin/cyangrid-automount",
+                                            safe_label, req.device
+                                        );
+                                        run_remote_shell(&addr, cmd).await
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                format_drive_ext4(&req.device, &req.label)
+                            };
+                            match res {
+                                Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
+                                Err(e) => ("400 Bad Request", "text/plain", e),
+                            }
+                        }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     },
                     ("POST", "/api/disks/evacuate") => match serde_json::from_str::<EvacuateDiskRequest>(body) {
-                        Ok(req) => match evacuate_drive(&req.mount_path) {
-                            Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
-                            Err(e) => ("400 Bad Request", "text/plain", e),
-                        },
+                        Ok(req) => {
+                            let local_addr = local_ref.lock().unwrap().addr.clone();
+                            let remote_target = req.node_addr.filter(|a| !a.is_empty() && a != &local_addr);
+                            let res = if let Some(addr) = remote_target {
+                                match validate_disk_mount(&req.mount_path) {
+                                    Ok(mp) => {
+                                        let cmd = format!(
+                                            "sudo rsync -aHAX --remove-source-files {mp}/ /mnt/cyangrid/cluster/ && sudo umount {mp}"
+                                        );
+                                        run_remote_shell(&addr, cmd).await
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                evacuate_drive(&req.mount_path)
+                            };
+                            match res {
+                                Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
+                                Err(e) => ("400 Bad Request", "text/plain", e),
+                            }
+                        }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     },
                     ("POST", "/api/disks/smart-test") => match serde_json::from_str::<SmartTestRequest>(body) {
-                        Ok(req) => match run_smart_test(&req.device, &req.mode) {
-                            Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
-                            Err(e) => ("400 Bad Request", "text/plain", e),
-                        },
+                        Ok(req) => {
+                            let local_addr = local_ref.lock().unwrap().addr.clone();
+                            let remote_target = req.node_addr.filter(|a| !a.is_empty() && a != &local_addr);
+                            let res = if let Some(addr) = remote_target {
+                                if req.mode != "short" && req.mode != "long" {
+                                    Err("SMART test mode must be 'short' or 'long'".to_string())
+                                } else {
+                                    match validate_block_device(&req.device) {
+                                        Ok(()) => {
+                                            let cmd = format!("sudo smartctl -t {} {}", req.mode, req.device);
+                                            run_remote_shell(&addr, cmd).await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            } else {
+                                run_smart_test(&req.device, &req.mode)
+                            };
+                            match res {
+                                Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
+                                Err(e) => ("400 Bad Request", "text/plain", e),
+                            }
+                        }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     },
                     ("POST", "/api/disks/spindown") => match serde_json::from_str::<SpindownRequest>(body) {
-                        Ok(req) => match set_disk_spindown(&req.device, req.minutes) {
-                            Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
-                            Err(e) => ("400 Bad Request", "text/plain", e),
-                        },
+                        Ok(req) => {
+                            let local_addr = local_ref.lock().unwrap().addr.clone();
+                            let remote_target = req.node_addr.filter(|a| !a.is_empty() && a != &local_addr);
+                            let res = if let Some(addr) = remote_target {
+                                match validate_block_device(&req.device) {
+                                    Ok(()) => {
+                                        let code = hdparm_spindown_code(req.minutes);
+                                        let cmd = format!("sudo hdparm -S {} {}", code, req.device);
+                                        run_remote_shell(&addr, cmd).await
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                set_disk_spindown(&req.device, req.minutes)
+                            };
+                            match res {
+                                Ok(msg) => { push_log(&logs_ref, msg.clone()); ("200 OK", "text/plain", msg) }
+                                Err(e) => ("400 Bad Request", "text/plain", e),
+                            }
+                        }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
                     },
                     ("POST", "/api/link") => match fetch_peer_manifest(body, "tcp").await {
@@ -766,53 +1000,85 @@ pub async fn start_web_server(
                     }
                     ("POST", "/api/tasks") => match serde_json::from_str::<TaskRequest>(body) {
                         Ok(tr) => {
-                            let kind = match tr.kind.as_str() {
-                                "cpu" => TaskKind::SumSquaresRange {
-                                    start: 0,
-                                    end: tr.end.unwrap_or(10_000_000),
-                                },
-                                "gpu" => TaskKind::GpuScaleAdd {
-                                    count: 65536,
-                                    scale: 3,
-                                    bias: 7,
-                                    gpu_index: None,
-                                },
-                                _ => TaskKind::ShellCommand {
-                                    cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
-                                    work_dir: tr.work_dir,
-                                },
-                            };
-                            let task = ComputeTask {
-                                task_id: format!("task-{}", &Uuid::new_v4().to_string()[..8]),
-                                kind,
-                                token: None,
-                            };
-                            let local_m = local_ref.lock().unwrap().clone();
                             let peer_list: Vec<NodeManifest> =
                                 peers_ref.lock().unwrap().values().cloned().collect();
 
-                            let target_node = pick_least_busy_node(&local_m, &peer_list);
-                            let res = if tr.target == "all" {
-                                let mut out = Vec::new();
-                                let lr = execute_task_local(task.clone(), &local_ref);
-                                out.push(format!("{}: {}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string())));
-                                for p in peer_list {
-                                    if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
-                                        out.push(format!("{}: {}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())));
-                                    }
-                                }
-                                out.join("\n")
-                            } else if target_node.addr == local_m.addr {
-                                let lr = execute_task_local(task, &local_ref);
-                                format!("{}: {}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string()))
+                            if tr.kind == "cpu" {
+                                let end = tr.end.unwrap_or(10_000_000).max(1);
+                                let record = dispatch_weighted_cpu_job(
+                                    end,
+                                    Arc::clone(&local_ref),
+                                    peer_list,
+                                )
+                                .await;
+                                let summary = format!(
+                                    "{} [{} ms] {} -> {}",
+                                    record.job_id,
+                                    record.duration_ms,
+                                    record.nodes_used.join(", "),
+                                    record.summary
+                                );
+                                push_job(&jobs_ref, record);
+                                push_log(&logs_ref, summary.clone());
+                                ("200 OK", "text/plain", summary)
                             } else {
-                                match send_task_to_peer(&target_node.addr, &task).await {
-                                    Ok(pr) => format!("{}: {}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())),
-                                    Err(e) => e,
-                                }
-                            };
-                            push_log(&logs_ref, res.clone());
-                            ("200 OK", "text/plain", res)
+                                let kind = match tr.kind.as_str() {
+                                    "gpu" => TaskKind::GpuScaleAdd {
+                                        count: 65536,
+                                        scale: 3,
+                                        bias: 7,
+                                        gpu_index: None,
+                                    },
+                                    _ => TaskKind::ShellCommand {
+                                        cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
+                                        work_dir: tr.work_dir,
+                                    },
+                                };
+                                let task = ComputeTask {
+                                    task_id: format!("task-{}", &Uuid::new_v4().to_string()[..8]),
+                                    kind,
+                                    token: None,
+                                };
+                                let local_m = local_ref.lock().unwrap().clone();
+                                let target_node = pick_least_busy_node(&local_m, &peer_list);
+                                let res = if tr.target == "all" {
+                                    let mut out = Vec::new();
+                                    let lr = execute_task_local(task.clone(), &local_ref);
+                                    out.push(format!(
+                                        "{}: {}",
+                                        lr.node_id,
+                                        lr.output.unwrap_or_else(|| lr.value.to_string())
+                                    ));
+                                    for p in peer_list {
+                                        if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
+                                            out.push(format!(
+                                                "{}: {}",
+                                                pr.node_id,
+                                                pr.output.unwrap_or_else(|| pr.value.to_string())
+                                            ));
+                                        }
+                                    }
+                                    out.join("\n")
+                                } else if target_node.addr == local_m.addr {
+                                    let lr = execute_task_local(task, &local_ref);
+                                    format!(
+                                        "{}: {}",
+                                        lr.node_id,
+                                        lr.output.unwrap_or_else(|| lr.value.to_string())
+                                    )
+                                } else {
+                                    match send_task_to_peer(&target_node.addr, &task).await {
+                                        Ok(pr) => format!(
+                                            "{}: {}",
+                                            pr.node_id,
+                                            pr.output.unwrap_or_else(|| pr.value.to_string())
+                                        ),
+                                        Err(e) => e,
+                                    }
+                                };
+                                push_log(&logs_ref, res.clone());
+                                ("200 OK", "text/plain", res)
+                            }
                         }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid task JSON: {e}")),
                     },
