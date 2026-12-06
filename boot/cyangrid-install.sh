@@ -8,7 +8,6 @@ echo "========================================================"
 echo "  CyanGrid Installer — Designed by Cyan Tech"
 echo "========================================================"
 
-# 1. Install system build, Vulkan, storage (mergerfs + SnapRAID + NFS), and SMART packages
 if command -v apt-get >/dev/null 2>&1; then
   echo "[1/6] Installing system dependencies via apt..."
   sudo apt-get update -y
@@ -30,26 +29,21 @@ if command -v apt-get >/dev/null 2>&1; then
     iputils-ping \
     whiptail \
     python3
-else
-  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, and NFS are installed manually."
 fi
 
-# 2. Bootstrap Rust toolchain if missing
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-  echo "[2/6] Rust not found. Installing rustup & stable toolchain..."
+  echo "[2/6] Installing rustup & stable toolchain..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
   export PATH="$HOME/.cargo/bin:$PATH"
 else
   echo "[2/6] Found Rust: $(rustc --version)"
 fi
 
-# 3. Compile CyanGrid release binary
 echo "[3/6] Building CyanGrid (--release)..."
 cd "$REPO_DIR"
 cargo build --release
 
-# 4. Install binary, helper scripts, and systemd services
-echo "[4/6] Installing binaries and boot services..."
+echo "[4/6] Installing binaries, scripts, and systemd services..."
 sudo mkdir -p \
   /usr/local/bin \
   /etc/cyangrid \
@@ -70,9 +64,13 @@ for pair in \
   "boot/cyangrid-cluster-storage.sh:/usr/local/bin/cyangrid-cluster-storage:0755" \
   "boot/cyangrid-run.sh:/usr/local/bin/cyangrid-run:0755" \
   "boot/cyangrid-install.sh:/usr/local/bin/cyangrid-install:0755" \
+  "boot/cyangrid-update.sh:/usr/local/bin/cyangrid-update:0755" \
+  "boot/cyangrid-automount.sh:/usr/local/bin/cyangrid-automount:0755" \
+  "boot/cyangrid-snapraid-sync.sh:/usr/local/bin/cyangrid-snapraid-sync:0755" \
   "boot/cyangrid.service:/etc/systemd/system/cyangrid.service:0644" \
   "boot/cyangrid-hotkey.service:/etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:/etc/systemd/system/cyangrid-storage.service:0644" \
+  "boot/cyangrid-automount.service:/etc/systemd/system/cyangrid-automount.service:0644" \
   "boot/cyangrid-snapraid.service:/etc/systemd/system/cyangrid-snapraid.service:0644" \
   "boot/cyangrid-snapraid.timer:/etc/systemd/system/cyangrid-snapraid.timer:0644" \
   "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
@@ -86,7 +84,6 @@ do
   fi
 done
 
-# 5. Configure FUSE (allow_other for mergerfs) and default config
 echo "[5/6] Configuring FUSE and default CyanGrid settings..."
 if [ -f /etc/fuse.conf ]; then
   sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
@@ -105,6 +102,8 @@ if [ ! -f "$CFG_FILE" ]; then
   "node_name": "${NODE_HOST}",
   "node_role": "node",
   "cluster_token": "",
+  "github_repo": "",
+  "github_token": "",
   "resource_cap_pct": 90,
   "task_port": 7421,
   "web_port": 7422,
@@ -119,11 +118,11 @@ if [ ! -f "$CFG_FILE" ]; then
 EOF
 fi
 
-# 6. Enable and start services
 echo "[6/6] Enabling systemd services..."
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl daemon-reload
   sudo systemctl enable --now nfs-server || true
+  sudo systemctl enable --now cyangrid-automount.service || true
   sudo systemctl enable --now cyangrid.service || true
   sudo systemctl enable --now cyangrid-storage.service || true
   sudo systemctl enable --now cyangrid-snapraid.timer || true
@@ -139,6 +138,5 @@ echo "  Web Console    : http://${IP_ADDR}:7422"
 echo "  Local Pool     : /mnt/cyangrid/pool"
 echo "  Cluster Drive  : /mnt/cyangrid/cluster"
 echo "  Config File    : ${CFG_FILE}"
-echo "  Settings Menu  : sudo cyangrid-settings"
-echo "  Manual Run     : CYANGRID_CONFIG_PATH=${CFG_FILE} cyangrid"
+echo "  OTA Updater    : sudo cyangrid-update"
 echo "========================================================"
