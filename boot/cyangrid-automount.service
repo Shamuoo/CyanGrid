@@ -1,0 +1,12 @@
+[Unit]
+Description=CyanGrid Vintage Drive UUID Auto-Mounter
+Before=cyangrid.service cyangrid-storage.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cyangrid-automount
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
