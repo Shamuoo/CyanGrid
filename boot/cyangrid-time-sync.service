@@ -1,0 +1,13 @@
+[Unit]
+Description=CyanGrid Dead-CMOS-Battery Clock Sync
+After=network-online.target
+Wants=network-online.target
+Before=cyangrid.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cyangrid-time-sync
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
