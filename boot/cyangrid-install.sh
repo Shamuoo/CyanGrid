@@ -28,12 +28,14 @@ if command -v apt-get >/dev/null 2>&1; then
     samba \
     nfs-kernel-server \
     nfs-common \
+    zram-tools \
+    systemd-timesyncd \
     iproute2 \
     iputils-ping \
     whiptail \
     python3
 else
-  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, hdparm, rsync, samba, and NFS are installed."
+  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, hdparm, rsync, samba, zram-tools, and NFS are installed."
 fi
 
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
@@ -74,6 +76,7 @@ for pair in \
   "boot/cyangrid-snapraid-sync.sh:/usr/local/bin/cyangrid-snapraid-sync:0755" \
   "boot/cyangrid-smb-setup.sh:/usr/local/bin/cyangrid-smb-setup:0755" \
   "boot/cyangrid-cache-mover.sh:/usr/local/bin/cyangrid-cache-mover:0755" \
+  "boot/cyangrid-time-sync.sh:/usr/local/bin/cyangrid-time-sync:0755" \
   "boot/cyangrid.service:/etc/systemd/system/cyangrid.service:0644" \
   "boot/cyangrid-hotkey.service:/etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:/etc/systemd/system/cyangrid-storage.service:0644" \
@@ -82,6 +85,7 @@ for pair in \
   "boot/cyangrid-snapraid.timer:/etc/systemd/system/cyangrid-snapraid.timer:0644" \
   "boot/cyangrid-cache-mover.service:/etc/systemd/system/cyangrid-cache-mover.service:0644" \
   "boot/cyangrid-cache-mover.timer:/etc/systemd/system/cyangrid-cache-mover.timer:0644" \
+  "boot/cyangrid-time-sync.service:/etc/systemd/system/cyangrid-time-sync.service:0644" \
   "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
 do
   SRC="${pair%%:*}"
@@ -93,7 +97,7 @@ do
   fi
 done
 
-echo "[5/6] Configuring FUSE, Samba, and default CyanGrid settings..."
+echo "[5/6] Configuring FUSE, zram, and default CyanGrid settings..."
 if [ -f /etc/fuse.conf ]; then
   sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
   if ! grep -q '^user_allow_other' /etc/fuse.conf; then
@@ -102,6 +106,18 @@ if [ -f /etc/fuse.conf ]; then
 else
   echo "user_allow_other" | sudo tee /etc/fuse.conf >/dev/null
 fi
+
+sudo tee /etc/default/zramswap >/dev/null <<'ZRAM'
+ALGO=lz4
+PERCENT=50
+PRIORITY=100
+ZRAM
+
+sudo tee /etc/sysctl.d/99-cyangrid-zram.conf >/dev/null <<'SYSCTL'
+vm.swappiness=100
+vm.page-cluster=0
+vm.vfs_cache_pressure=50
+SYSCTL
 
 CFG_FILE="/etc/cyangrid/cyangrid-config.json"
 if [ ! -f "$CFG_FILE" ]; then
@@ -134,6 +150,9 @@ fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl daemon-reload
+  sudo systemctl enable --now zramswap || true
+  sudo systemctl enable --now systemd-timesyncd || true
+  sudo systemctl enable --now cyangrid-time-sync.service || true
   sudo systemctl enable --now nfs-server || true
   sudo systemctl enable --now cyangrid-automount.service || true
   sudo systemctl enable --now cyangrid.service || true
