@@ -89,7 +89,8 @@ for pair in \
   "boot/cyangrid-time-sync.service:/etc/systemd/system/cyangrid-time-sync.service:0644" \
   "boot/cyangrid-update.service:/etc/systemd/system/cyangrid-update.service:0644" \
   "boot/cyangrid-update.timer:/etc/systemd/system/cyangrid-update.timer:0644" \
-  "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
+  "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644" \
+  "boot/cyangrid-docker-deploy.sh:/usr/local/bin/cyangrid-docker-deploy:0755" \
 do
   SRC="${pair%%:*}"
   REST="${pair#*:}"
