@@ -66,12 +66,12 @@ sudo mkdir -p \
 sudo install -m 0755 "$REPO_DIR/target/release/cyangrid" /usr/local/bin/cyangrid
 
 for pair in \
-  "boot/cyangrid-join.sh:/usr/local/bin/cyangrid-join:0755" \
   "boot/launch-settings.sh:/usr/local/bin/cyangrid-settings:0755" \
   "boot/cyangrid-boot-init.sh:/usr/local/bin/cyangrid-boot-init:0755" \
   "boot/cyangrid-cluster-storage.sh:/usr/local/bin/cyangrid-cluster-storage:0755" \
   "boot/cyangrid-run.sh:/usr/local/bin/cyangrid-run:0755" \
   "boot/cyangrid-install.sh:/usr/local/bin/cyangrid-install:0755" \
+  "boot/cyangrid-join.sh:/usr/local/bin/cyangrid-join:0755" \
   "boot/cyangrid-update.sh:/usr/local/bin/cyangrid-update:0755" \
   "boot/cyangrid-automount.sh:/usr/local/bin/cyangrid-automount:0755" \
   "boot/cyangrid-snapraid-sync.sh:/usr/local/bin/cyangrid-snapraid-sync:0755" \
@@ -87,6 +87,8 @@ for pair in \
   "boot/cyangrid-cache-mover.service:/etc/systemd/system/cyangrid-cache-mover.service:0644" \
   "boot/cyangrid-cache-mover.timer:/etc/systemd/system/cyangrid-cache-mover.timer:0644" \
   "boot/cyangrid-time-sync.service:/etc/systemd/system/cyangrid-time-sync.service:0644" \
+  "boot/cyangrid-update.service:/etc/systemd/system/cyangrid-update.service:0644" \
+  "boot/cyangrid-update.timer:/etc/systemd/system/cyangrid-update.timer:0644" \
   "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
 do
   SRC="${pair%%:*}"
@@ -126,9 +128,10 @@ if [ ! -f "$CFG_FILE" ]; then
   sudo tee "$CFG_FILE" >/dev/null <<EOF
 {
   "node_name": "${NODE_HOST}",
+  "location": "",
   "node_role": "node",
   "cluster_token": "",
-  "github_repo": "",
+  "github_repo": "Shamuoo/CyanGrid",
   "github_token": "",
   "resource_cap_pct": 90,
   "task_port": 7421,
@@ -160,6 +163,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl enable --now cyangrid-storage.service || true
   sudo systemctl enable --now cyangrid-snapraid.timer || true
   sudo systemctl enable --now cyangrid-cache-mover.timer || true
+  sudo systemctl enable --now cyangrid-update.timer || true
 fi
 
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -173,5 +177,5 @@ echo "  Node Settings  : http://${IP_ADDR}:7422/settings"
 echo "  SMB Share      : \\\\${IP_ADDR}\\cluster"
 echo "  Local Pool     : /mnt/cyangrid/pool"
 echo "  Cluster Drive  : /mnt/cyangrid/cluster"
-echo "  OTA Updater    : sudo cyangrid-update"
+echo "  OTA Updater    : sudo cyangrid-update (auto every 6h)"
 echo "========================================================"
