@@ -21,13 +21,13 @@ case "$TARGET_ARCH" in
     DEBIAN_SUITE="trixie"
     KERNEL_PKG="linux-image-amd64"
     RUST_TARGET="x86_64-unknown-linux-gnu"
-    CHROOT_GRUB_PKG=""
+    CHROOT_GRUB_PKG="grub-pc-bin grub-efi-amd64-bin"
     ;;
   i386)
     DEBIAN_SUITE="bookworm"
     KERNEL_PKG="linux-image-686-pae"
     RUST_TARGET="i686-unknown-linux-gnu"
-    CHROOT_GRUB_PKG=""
+    CHROOT_GRUB_PKG="grub-pc-bin grub-efi-ia32-bin"
     ;;
   arm64)
     DEBIAN_SUITE="trixie"
@@ -95,8 +95,8 @@ for pair in \
   "boot/cyangrid-cluster-storage.sh:usr/local/bin/cyangrid-cluster-storage:0755" \
   "boot/cyangrid-run.sh:usr/local/bin/cyangrid-run:0755" \
   "boot/cyangrid-install.sh:usr/local/bin/cyangrid-install:0755" \
-  "boot/cyangrid-update.sh:usr/local/bin/cyangrid-update:0755" \
   "boot/cyangrid-join.sh:usr/local/bin/cyangrid-join:0755" \
+  "boot/cyangrid-update.sh:usr/local/bin/cyangrid-update:0755" \
   "boot/cyangrid-automount.sh:usr/local/bin/cyangrid-automount:0755" \
   "boot/cyangrid-snapraid-sync.sh:usr/local/bin/cyangrid-snapraid-sync:0755" \
   "boot/cyangrid-smb-setup.sh:usr/local/bin/cyangrid-smb-setup:0755" \
@@ -132,7 +132,7 @@ sed -i 's/main$/main contrib non-free-firmware/' /etc/apt/sources.list || true
 
 apt-get update
 apt-get install -y --no-install-recommends \
-  ${KERNEL_PKG} live-boot systemd systemd-sysv dbus \
+  ${KERNEL_PKG} live-boot systemd systemd-sysv dbus sudo \
   firmware-linux-free firmware-realtek firmware-misc-nonfree \
   ca-certificates curl libvulkan1 mesa-vulkan-drivers libudev1 \
   fuse3 mergerfs snapraid smartmontools hdparm rsync samba \
@@ -169,6 +169,7 @@ fi
 cat > /etc/cyangrid/cyangrid-config.json <<CFG
 {
   "node_name": "cyangrid-${EDITION}-${TARGET_ARCH}",
+  "location": "",
   "node_role": "${EDITION}",
   "cluster_token": "",
   "github_repo": "",
@@ -193,7 +194,7 @@ fi
 if [ "${EDITION}" = "terminal" ]; then
   apt-get install -y --no-install-recommends \
     xorg xfce4 xfce4-terminal thunar lightdm lightdm-gtk-greeter \
-    network-manager-gnome firefox-esr sudo calamares calamares-settings-debian
+    network-manager-gnome firefox-esr calamares calamares-settings-debian
 
   if ! id -u cyangrid >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo,video,render cyangrid
