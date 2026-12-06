@@ -182,7 +182,6 @@ pub fn collect_drives_cached() -> Vec<DriveInfo> {
                         .trim()
                         .to_string();
 
-                    // Find mountpoint on disk or first mounted partition
                     let mut mount_path = dev
                         .get("mountpoint")
                         .and_then(|m| m.as_str())
@@ -277,6 +276,8 @@ pub fn collect_manifest(port: u16) -> NodeManifest {
         eth_ifaces: probe_eth_ifaces(),
         node_role: settings.node_role,
         drives: collect_drives_cached(),
+        location: settings.location,
+        draining: false,
     }
 }
 
@@ -305,4 +306,5 @@ pub fn refresh_manifest_live(manifest: &mut NodeManifest) {
     manifest.eth_ifaces = probe_eth_ifaces();
     manifest.node_role = settings.node_role;
     manifest.drives = collect_drives_cached();
+    manifest.location = settings.location;
 }
