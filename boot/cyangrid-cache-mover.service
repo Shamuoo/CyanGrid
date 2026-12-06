@@ -1,0 +1,6 @@
+[Unit]
+Description=CyanGrid Nightly Cache Mover (Cache -> Pool)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cyangrid-cache-mover
