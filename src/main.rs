@@ -49,17 +49,17 @@ async fn main() {
         }
     });
 
+    // TCP Task Listener
     let listener = TcpListener::bind(format!("0.0.0.0:{task_port}"))
         .await
         .expect("Failed to bind CyanGrid task port");
     tokio::spawn(worker::serve_task_listener(listener, Arc::clone(&local)));
 
-    tokio::spawn(net::start_udp_discovery(
-        Arc::clone(&local),
-        Arc::clone(&peers),
-    ));
+    // UDP Discovery & Heartbeat Pruner
+    tokio::spawn(net::start_udp_discovery(Arc::clone(&local), Arc::clone(&peers)));
     tokio::spawn(net::start_heartbeat_pruner(Arc::clone(&peers)));
 
+    // Web Console
     tokio::spawn(web::start_web_server(
         web_port,
         Arc::clone(&local),
