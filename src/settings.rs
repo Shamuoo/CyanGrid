@@ -17,6 +17,10 @@ pub struct CyanGridSettings {
     pub node_role: String, // "node" or "terminal"
     #[serde(default)]
     pub cluster_token: String,
+    #[serde(default)]
+    pub github_repo: String, // e.g. "YourUser/CyanGrid"
+    #[serde(default)]
+    pub github_token: String, // Optional PAT (contents:read) for private repos
     pub resource_cap_pct: u8,
     pub task_port: u16,
     pub web_port: u16,
@@ -36,6 +40,8 @@ impl Default for CyanGridSettings {
             node_name: String::new(),
             node_role: "node".to_string(),
             cluster_token: String::new(),
+            github_repo: String::new(),
+            github_token: String::new(),
             resource_cap_pct: 90,
             task_port: 7421,
             web_port: 7422,
@@ -142,9 +148,9 @@ pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String
         .output();
 
     let branch_arg = branches.join(":");
-    // minfreespace=1G keeps small vintage 40-200 GB drives usable
+    // minfreespace=1G + moveonenospc=true keeps small vintage drives usable without mid-copy errors
     let opts = format!(
-        "category.create={},minfreespace=1G,allow_other,use_ino,ignorepponrename=true",
+        "category.create={},minfreespace=1G,moveonenospc=true,allow_other,use_ino,ignorepponrename=true",
         clean.merge_policy
     );
 
