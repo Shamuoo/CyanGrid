@@ -59,7 +59,6 @@ elif [ "$TARGET_ARCH" = "arm64" ]; then
   BIN_PATH="$REPO_DIR/target/$RUST_TARGET/release/cyangrid"
 else
   # Cross-compile for i386 inside a native 64-bit Debian 12 (Bookworm) container
-  # to match Bookworm glibc without hitting 32-bit container syscall bugs
   docker run --rm \
     -v "$REPO_DIR:/src" -w /src \
     rust:1-bookworm \
@@ -77,8 +76,9 @@ fi
 
 if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo debootstrap --arch=arm64 --foreign --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
-  if command -v qemu-aarch64-static >/dev/null 2>&1; then
-    sudo cp "$(command -v qemu-aarch64-static)" "$ROOTFS_DIR/usr/bin/"
+  QEMU_BIN="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
+  if [ -n "$QEMU_BIN" ]; then
+    sudo cp "$QEMU_BIN" "$ROOTFS_DIR/usr/bin/"
   fi
   sudo chroot "$ROOTFS_DIR" /debootstrap/debootstrap --second-stage
 else
@@ -111,7 +111,9 @@ for pair in \
   "boot/cyangrid-snapraid.timer:etc/systemd/system/cyangrid-snapraid.timer:0644" \
   "boot/cyangrid-cache-mover.service:etc/systemd/system/cyangrid-cache-mover.service:0644" \
   "boot/cyangrid-cache-mover.timer:etc/systemd/system/cyangrid-cache-mover.timer:0644" \
-  "boot/cyangrid-time-sync.service:etc/systemd/system/cyangrid-time-sync.service:0644"
+  "boot/cyangrid-time-sync.service:etc/systemd/system/cyangrid-time-sync.service:0644" \
+  "boot/cyangrid-update.service:etc/systemd/system/cyangrid-update.service:0644" \
+  "boot/cyangrid-update.timer:etc/systemd/system/cyangrid-update.timer:0644"
 do
   SRC="${pair%%:*}"; REST="${pair#*:}"; DST="${REST%%:*}"; MODE="${REST#*:}"
   if [ -f "$REPO_DIR/$SRC" ]; then
@@ -172,7 +174,7 @@ cat > /etc/cyangrid/cyangrid-config.json <<CFG
   "location": "",
   "node_role": "${EDITION}",
   "cluster_token": "",
-  "github_repo": "",
+  "github_repo": "Shamuoo/CyanGrid",
   "github_token": "",
   "resource_cap_pct": \${DEFAULT_CAP},
   "task_port": 7421,
@@ -278,6 +280,7 @@ systemctl enable nfs-server || true
 systemctl enable cyangrid-storage.service || true
 systemctl enable cyangrid-snapraid.timer || true
 systemctl enable cyangrid-cache-mover.timer || true
+systemctl enable cyangrid-update.timer || true
 
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/*
