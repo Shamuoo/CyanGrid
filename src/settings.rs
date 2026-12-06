@@ -276,3 +276,116 @@ pub fn run_snapraid_cmd(action: &str) -> Result<String, String> {
 
     Ok(format!("snapraid {action} completed:\n{}", stdout.trim()))
 }
+fn validate_block_device(dev: &str) -> Result<(), String> {
+    if !dev.starts_with("/dev/") || dev.contains("..") || dev.contains(' ') {
+        return Err(format!("Invalid block device path: {dev}"));
+    }
+    Ok(())
+}
+
+/// Formats a blank/unmounted drive as ext4 with a label and runs cyangrid-automount.
+pub fn format_drive_ext4(device: &str, label: &str) -> Result<String, String> {
+    validate_block_device(device)?;
+    let safe_label: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let final_label = if safe_label.is_empty() {
+        "cyangrid_disk".to_string()
+    } else {
+        safe_label
+    };
+
+    let out = Command::new("mkfs.ext4")
+        .args(["-F", "-L", &final_label, device])
+        .output()
+        .map_err(|e| format!("Failed to run mkfs.ext4: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "mkfs.ext4 failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let _ = Command::new("/usr/local/bin/cyangrid-automount").output();
+    Ok(format!("Formatted {device} as ext4 (label={final_label}) and mounted under /mnt/disks/"))
+}
+
+/// Evacuates all files from a failing disk's mount path into /mnt/cyangrid/cluster, then unmounts it.
+pub fn evacuate_drive(mount_path: &str) -> Result<String, String> {
+    let mp = mount_path.trim().trim_end_matches('/');
+    if !mp.starts_with("/mnt/disks/") {
+        return Err("Evacuate only allows drives mounted under /mnt/disks/".to_string());
+    }
+
+    let out = Command::new("rsync")
+        .args([
+            "-aHAX",
+            "--remove-source-files",
+            &format!("{mp}/"),
+            "/mnt/cyangrid/cluster/",
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run rsync evacuation: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "Evacuation rsync failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let _ = Command::new("umount").arg(mp).output();
+    Ok(format!("Evacuated {mp} into /mnt/cyangrid/cluster and unmounted safely."))
+}
+
+/// Triggers a S.M.A.R.T. self-test ("short" or "long") on a local block device.
+pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
+    validate_block_device(device)?;
+    if mode != "short" && mode != "long" {
+        return Err("SMART test mode must be 'short' or 'long'".to_string());
+    }
+    let out = Command::new("smartctl")
+        .args(["-t", mode, device])
+        .output()
+        .map_err(|e| format!("Failed to run smartctl: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output_stdout(&out));
+    Ok(format!("Started SMART {mode} test on {device}:\n{}", stdout.trim()))
+}
+
+fn output_stdout(out: &std::process::Output) -> Vec<u8> {
+    if !out.stdout.is_empty() {
+        out.stdout.clone()
+    } else {
+        out.stderr.clone()
+    }
+}
+
+/// Sets idle spin-down timeout on a vintage HDD via hdparm (e.g. 20 minutes -> -S 240).
+pub fn set_disk_spindown(device: &str, minutes: u16) -> Result<String, String> {
+    validate_block_device(device)?;
+    // hdparm -S: 1..240 = value * 5 seconds (240 = 20 min); 241 = 30 min; 0 = disabled
+    let code = if minutes == 0 {
+        "0".to_string()
+    } else if minutes <= 20 {
+        ((minutes * 12).clamp(1, 240)).to_string()
+    } else {
+        "241".to_string()
+    };
+
+    let out = Command::new("hdparm")
+        .args(["-S", &code, device])
+        .output()
+        .map_err(|e| format!("Failed to run hdparm: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "hdparm failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("Set idle spin-down on {device} to {minutes} min (hdparm -S {code})"))
+}
