@@ -90,6 +90,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       <input id="peer-addr" type="text" placeholder="Peer IP:7421 (e.g. 192.168.1.41:7421)" style="width:260px" />
       <button onclick="linkPeer()">Link Peer</button>
       <button onclick="clearPeers()">Clear Peers</button>
+      <button onclick="updateCluster()" style="background:#0f766e;border-color:#0f766e;">Update All Nodes (GitHub)</button>
     </div>
     <table>
       <thead><tr><th>Node</th><th>Role</th><th>Arch</th><th>Link / Ping</th><th>CPU</th><th>RAM Free</th><th>Storage Free</th></tr></thead>
@@ -139,7 +140,6 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       const storageGb = Math.round(allDevices.reduce((a, d) => a + (d.storage_free_mb || 0), 0) / 1024);
       document.getElementById('tot-storage').textContent = storageGb + ' GB';
 
-      // Render Visual Drive Rack
       const rack = document.getElementById('drive-rack');
       rack.innerHTML = '';
       let totalDrives = 0;
@@ -176,7 +176,6 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       }
       document.getElementById('drive-count').textContent = totalDrives;
 
-      // Render Node Table
       const tbody = document.getElementById('nodes-body');
       tbody.innerHTML = allDevices.map(d => `
         <tr>
@@ -227,6 +226,13 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
     async function clearPeers() {
       const r = await fetch('/api/clear-peers', { method: 'POST' });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function updateCluster() {
+      if (!confirm('Pull latest GitHub release and rolling-restart all nodes?')) return;
+      const r = await fetch('/api/update-cluster', { method: 'POST' });
       alert(await r.text());
       refresh();
     }
@@ -351,8 +357,32 @@ pub async fn start_web_server(
                     ("POST", "/api/clear-peers") => {
                         peers_ref.lock().unwrap().clear();
                         let msg = "Cleared connected peers list".to_string();
-                        push_log(&logs_ref, msg.to_string());
-                        ("200 OK", "text/plain", msg.to_string())
+                        push_log(&logs_ref, msg.clone());
+                        ("200 OK", "text/plain", msg)
+                    }
+                    ("POST", "/api/update-cluster") => {
+                        let peer_list: Vec<NodeManifest> =
+                            peers_ref.lock().unwrap().values().cloned().collect();
+                        let task = ComputeTask {
+                            task_id: format!("ota-{}", &Uuid::new_v4().to_string()[..8]),
+                            kind: TaskKind::ShellCommand {
+                                cmd: "sudo /usr/local/bin/cyangrid-update".to_string(),
+                                work_dir: None,
+                            },
+                            token: None,
+                        };
+                        let mut results = Vec::new();
+                        for p in peer_list {
+                            match send_task_to_peer(&p.addr, &task).await {
+                                Ok(r) => results.push(format!("{}: {}", p.node_id, r.output.unwrap_or_default())),
+                                Err(e) => results.push(format!("{}: {e}", p.node_id)),
+                            }
+                        }
+                        let local_res = execute_task_local(task, &local_ref);
+                        results.push(format!("local: {}", local_res.output.unwrap_or_default()));
+                        let out = results.join("\n");
+                        push_log(&logs_ref, out.clone());
+                        ("200 OK", "text/plain", out)
                     }
                     ("POST", "/api/tasks") => match serde_json::from_str::<TaskRequest>(body) {
                         Ok(tr) => {
@@ -385,10 +415,10 @@ pub async fn start_web_server(
                             let res = if tr.target == "all" {
                                 let mut out = Vec::new();
                                 let lr = execute_task_local(task.clone(), &local_ref);
-                                out.push(format!("{}: {:?}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string())));
+                                out.push(format!("{}: {}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string())));
                                 for p in peer_list {
                                     if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
-                                        out.push(format!("{}: {:?}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())));
+                                        out.push(format!("{}: {}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())));
                                     }
                                 }
                                 out.join("\n")
