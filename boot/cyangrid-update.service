@@ -1,0 +1,8 @@
+[Unit]
+Description=CyanGrid Automatic GitHub Release Updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cyangrid-update
