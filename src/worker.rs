@@ -63,10 +63,10 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
 
-    let params_data = [count, scale, bias, 0u32];
+    let uniform_data = [count, scale, bias, 0u32];
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("params"),
-        contents: bytemuck::cast_slice(¶ms_data),
+        contents: bytemuck::cast_slice(&uniform_data),
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
