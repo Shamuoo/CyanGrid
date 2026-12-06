@@ -66,6 +66,7 @@ sudo mkdir -p \
 sudo install -m 0755 "$REPO_DIR/target/release/cyangrid" /usr/local/bin/cyangrid
 
 for pair in \
+  "boot/cyangrid-join.sh:/usr/local/bin/cyangrid-join:0755" \
   "boot/launch-settings.sh:/usr/local/bin/cyangrid-settings:0755" \
   "boot/cyangrid-boot-init.sh:/usr/local/bin/cyangrid-boot-init:0755" \
   "boot/cyangrid-cluster-storage.sh:/usr/local/bin/cyangrid-cluster-storage:0755" \
