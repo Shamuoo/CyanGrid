@@ -67,6 +67,33 @@ jobs:
           path: cyangrid-${{ matrix.edition }}-${{ matrix.arch }}.iso
           retention-days: 14
 
+      - name: Package OTA update bundle (node editions)
+        if: matrix.edition == 'node'
+        run: |
+          mkdir -p ota-pkg
+          cp target/release/cyangrid ota-pkg/cyangrid 2>/dev/null \
+            || cp target/*/release/cyangrid ota-pkg/cyangrid 2>/dev/null \
+            || cp target-i386/*/release/cyangrid ota-pkg/cyangrid
+          cp boot/cyangrid-cluster-storage.sh ota-pkg/cyangrid-cluster-storage || true
+          cp boot/cyangrid-run.sh ota-pkg/cyangrid-run || true
+          cp boot/launch-settings.sh ota-pkg/cyangrid-settings || true
+          cp boot/cyangrid-join.sh ota-pkg/cyangrid-join || true
+          cp boot/cyangrid-update.sh ota-pkg/cyangrid-update || true
+          cp boot/cyangrid-automount.sh ota-pkg/cyangrid-automount || true
+          cp boot/cyangrid-snapraid-sync.sh ota-pkg/cyangrid-snapraid-sync || true
+          cp boot/cyangrid-smb-setup.sh ota-pkg/cyangrid-smb-setup || true
+          cp boot/cyangrid-cache-mover.sh ota-pkg/cyangrid-cache-mover || true
+          cp boot/cyangrid-time-sync.sh ota-pkg/cyangrid-time-sync || true
+          tar -czf cyangrid-update-${{ matrix.arch }}.tar.gz -C ota-pkg .
+
+      - name: Upload OTA update bundle
+        if: matrix.edition == 'node'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyangrid-update-${{ matrix.arch }}.tar.gz
+          path: cyangrid-update-${{ matrix.arch }}.tar.gz
+          retention-days: 14
+
   release:
     needs: build-iso
     runs-on: ubuntu-latest
@@ -99,7 +126,7 @@ jobs:
           echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
           echo "Next release version: ${NEXT_TAG}"
 
-      - name: Download all built ISOs
+      - name: Download all built ISOs and OTA bundles
         uses: actions/download-artifact@v4
         with:
           path: dist
@@ -108,7 +135,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd dist
-          sha256sum *.iso > SHA256SUMS.txt
+          sha256sum *.iso *.tar.gz > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
