@@ -27,7 +27,12 @@ pub fn print_running_banner(manifest: &NodeManifest) {
     );
 }
 
-fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>) -> Result<u128, String> {
+fn run_gpu_scale_add(
+    count: u32,
+    scale: u32,
+    bias: u32,
+    gpu_index: Option<usize>,
+) -> Result<u128, String> {
     let instance = wgpu::Instance::default();
     let adapters: Vec<wgpu::Adapter> = instance.enumerate_adapters(wgpu::Backends::all());
     let adapter = match gpu_index {
@@ -97,8 +102,14 @@ fn run_gpu_scale_add(count: u32, scale: u32, bias: u32, gpu_index: Option<usize>
         label: Some("bg"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: storage_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: storage_buf.as_entire_binding(),
+            },
         ],
     });
 
@@ -161,26 +172,29 @@ pub fn execute_task_local(task: ComputeTask, local: &Arc<Mutex<NodeManifest>>) -
                 output: None,
             }
         }
-        TaskKind::GpuScaleAdd { count, scale, bias, gpu_index } => {
-            match run_gpu_scale_add(count, scale, bias, gpu_index) {
-                Ok(val) => TaskResult {
-                    task_id: task.task_id,
-                    node_id,
-                    value: val,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    manifest_json: None,
-                    output: None,
-                },
-                Err(err) => TaskResult {
-                    task_id: task.task_id,
-                    node_id,
-                    value: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    manifest_json: None,
-                    output: Some(err),
-                },
-            }
-        }
+        TaskKind::GpuScaleAdd {
+            count,
+            scale,
+            bias,
+            gpu_index,
+        } => match run_gpu_scale_add(count, scale, bias, gpu_index) {
+            Ok(val) => TaskResult {
+                task_id: task.task_id,
+                node_id,
+                value: val,
+                duration_ms: started.elapsed().as_millis() as u64,
+                manifest_json: None,
+                output: None,
+            },
+            Err(err) => TaskResult {
+                task_id: task.task_id,
+                node_id,
+                value: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                manifest_json: None,
+                output: Some(err),
+            },
+        },
         TaskKind::ShellCommand { cmd, work_dir } => {
             let mut command = std::process::Command::new("sh");
             command.arg("-c").arg(&cmd);
@@ -260,16 +274,17 @@ pub async fn serve_task_listener(listener: TcpListener, local: Arc<Mutex<NodeMan
                     return;
                 }
 
-                let result = tokio::task::spawn_blocking(move || execute_task_local(task, &local_ref))
-                    .await
-                    .unwrap_or_else(|e| TaskResult {
-                        task_id: "err".to_string(),
-                        node_id: "local".to_string(),
-                        value: 1,
-                        duration_ms: 0,
-                        manifest_json: None,
-                        output: Some(format!("Worker join error: {e}")),
-                    });
+                let result =
+                    tokio::task::spawn_blocking(move || execute_task_local(task, &local_ref))
+                        .await
+                        .unwrap_or_else(|e| TaskResult {
+                            task_id: "err".to_string(),
+                            node_id: "local".to_string(),
+                            value: 1,
+                            duration_ms: 0,
+                            manifest_json: None,
+                            output: Some(format!("Worker join error: {e}")),
+                        });
 
                 if let Ok(out) = serde_json::to_string(&result) {
                     let _ = writer.write_all(format!("{out}\n").as_bytes()).await;
@@ -334,13 +349,18 @@ pub async fn fetch_peer_manifest(addr: &str, link_type: &str) -> Result<NodeMani
 }
 
 pub fn pick_least_busy_node(local: &NodeManifest, peers: &[NodeManifest]) -> NodeManifest {
-    let mut candidates: Vec<&NodeManifest> = peers.iter().filter(|p| p.node_role == "node").collect();
-    if local.node_role == "node" {
+    let mut candidates: Vec<&NodeManifest> = peers
+        .iter()
+        .filter(|p| !p.draining && p.node_role == "node")
+        .collect();
+    if !local.draining && local.node_role == "node" {
         candidates.push(local);
     }
     if candidates.is_empty() {
-        candidates.push(local);
-        candidates.extend(peers.iter());
+        candidates.extend(peers.iter().filter(|p| !p.draining && p.node_role != "storage"));
+        if !local.draining && local.node_role != "storage" {
+            candidates.push(local);
+        }
     }
     candidates
         .into_iter()
