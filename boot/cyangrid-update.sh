@@ -21,15 +21,11 @@ read -r GH_REPO GH_TOKEN WEB_PORT < <(python3 -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
-    print(d.get("github_repo", ""), d.get("github_token", ""), d.get("web_port", 7422))
+    repo = d.get("github_repo", "").strip() or "Shamuoo/CyanGrid"
+    print(repo, d.get("github_token", ""), d.get("web_port", 7422))
 except Exception:
-    print("", "", 7422)
+    print("Shamuoo/CyanGrid", "", 7422)
 ' "$CFG_FILE")
-
-if [ -z "$GH_REPO" ]; then
-  echo "[CyanGrid Update] github_repo not set in $CFG_FILE; skipping."
-  exit 0
-fi
 
 AUTH_ARGS=()
 if [ -n "$GH_TOKEN" ]; then
@@ -54,8 +50,8 @@ for a in d.get("assets", []):
 print(tag, aid)
 ' "$ASSET_NAME")
 
-if [ -z "$TAG" ] || [ -z "$ASSET_ID" ]; then
-  echo "[CyanGrid Update] Release ${TAG:-unknown} does not have ${ASSET_NAME} yet; skipping."
+if [ -z "$TAG" ] \vert{}\vert{} [ -z "$ASSET_ID" ]; then
+  echo "[CyanGrid Update] Release ${TAG:-unknown} does not have${ASSET_NAME} yet; skipping."
   exit 0
 fi
 
