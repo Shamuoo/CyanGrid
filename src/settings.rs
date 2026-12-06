@@ -6,7 +6,11 @@ use std::process::Command;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskAssignment {
     pub mount_path: String,
-    pub role: String, // "pool", "parity", "cache", or "ignore"
+    pub role: String, // "pool", "parity", "cache", "ignore"
+}
+
+fn default_github_repo() -> String {
+    "Shamuoo/CyanGrid".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,10 +20,10 @@ pub struct CyanGridSettings {
     #[serde(default)]
     pub location: String,
     #[serde(default)]
-    pub node_role: String, // "node", "storage", or "terminal"
+    pub node_role: String, // "node", "terminal", "storage"
     #[serde(default)]
     pub cluster_token: String,
-    #[serde(default)]
+    #[serde(default = "default_github_repo")]
     pub github_repo: String,
     #[serde(default)]
     pub github_token: String,
@@ -43,7 +47,7 @@ impl Default for CyanGridSettings {
             location: String::new(),
             node_role: "node".to_string(),
             cluster_token: String::new(),
-            github_repo: String::new(),
+            github_repo: default_github_repo(),
             github_token: String::new(),
             resource_cap_pct: 90,
             task_port: 7421,
@@ -62,37 +66,35 @@ impl Default for CyanGridSettings {
 impl CyanGridSettings {
     pub fn normalized(mut self) -> Self {
         self.resource_cap_pct = self.resource_cap_pct.clamp(10, 95);
-        if !["node", "terminal", "storage"].contains(&self.node_role.as_str()) {
-            self.node_role = "node".to_string();
-        }
         if self.pool_mount_path.trim().is_empty() {
             self.pool_mount_path = "/mnt/cyangrid/pool".to_string();
         }
         if self.cache_mount_path.trim().is_empty() {
             self.cache_mount_path = "/mnt/cyangrid/cache".to_string();
         }
-        if !["mfs", "epmfs", "ff"].contains(&self.merge_policy.as_str()) {
+        if self.merge_policy.trim().is_empty() {
             self.merge_policy = "mfs".to_string();
         }
-        for d in &mut self.disks {
-            match d.role.as_str() {
-                "pool" | "parity" | "cache" | "ignore" => {}
-                _ => d.role = "ignore".to_string(),
-            }
+        if self.github_repo.trim().is_empty() {
+            self.github_repo = default_github_repo();
+        }
+        if !["node", "terminal", "storage"].contains(&self.node_role.as_str()) {
+            self.node_role = "node".to_string();
         }
         self
     }
 
     pub fn allowed_cpu_threads(&self, total_cores: usize) -> usize {
-        ((total_cores * self.resource_cap_pct as usize) / 100).max(1)
+        let cap = self.resource_cap_pct.clamp(10, 95) as usize;
+        ((total_cores.max(1) * cap) / 100).max(1)
     }
 
     pub fn allowed_ram_mb(&self, free_ram_mb: u64) -> u64 {
-        (free_ram_mb * self.resource_cap_pct as u64) / 100
+        (free_ram_mb * self.resource_cap_pct.clamp(10, 95) as u64) / 100
     }
 
     pub fn allowed_storage_mb(&self, free_storage_mb: u64) -> u64 {
-        (free_storage_mb * self.resource_cap_pct as u64) / 100
+        (free_storage_mb * self.resource_cap_pct.clamp(10, 95) as u64) / 100
     }
 }
 
@@ -101,6 +103,10 @@ pub fn config_path() -> PathBuf {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
+    }
+    let etc_path = PathBuf::from("/etc/cyangrid/cyangrid-config.json");
+    if etc_path.exists() {
+        return etc_path;
     }
     PathBuf::from("cyangrid-config.json")
 }
@@ -117,12 +123,13 @@ pub fn load_settings() -> CyanGridSettings {
     def
 }
 
-pub fn save_settings(settings: &CyanGridSettings) -> Result<(), String> {
-    let clean = settings.clone().normalized();
+pub fn save_settings(cfg: &CyanGridSettings) -> Result<(), String> {
+    let clean = cfg.clone().normalized();
     let path = config_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create config directory: {e}"))?;
         }
     }
     let json = serde_json::to_string_pretty(&clean)
@@ -130,83 +137,33 @@ pub fn save_settings(settings: &CyanGridSettings) -> Result<(), String> {
     fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
-pub fn validate_block_device(dev: &str) -> Result<(), String> {
-    if !dev.starts_with("/dev/")
-        || dev.contains("..")
-        || !dev
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-')
-    {
-        return Err(format!("Invalid block device path: {dev}"));
-    }
-    Ok(())
-}
-
-pub fn validate_disk_mount(mp: &str) -> Result<String, String> {
-    let clean = mp.trim().trim_end_matches('/').to_string();
-    if !clean.starts_with("/mnt/disks/")
-        || clean.contains("..")
-        || !clean
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-')
-    {
-        return Err("Mount path must be a safe path under /mnt/disks/".to_string());
-    }
-    Ok(clean)
-}
-
-pub fn sanitize_label(label: &str) -> String {
-    let safe: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    if safe.is_empty() {
-        "cyangrid_disk".to_string()
-    } else {
-        safe
-    }
-}
-
-pub fn hdparm_spindown_code(minutes: u16) -> String {
-    if minutes == 0 {
-        "0".to_string()
-    } else if minutes <= 20 {
-        ((minutes * 12).clamp(1, 240)).to_string()
-    } else {
-        "241".to_string()
-    }
-}
-
-/// Mounts all disks assigned role "pool" into `pool_mount_path` via mergerfs.
-pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String> {
-    let clean = settings.clone().normalized();
-    let branches: Vec<String> = clean
+pub fn mount_mergerfs_pool(cfg: &CyanGridSettings) -> Result<String, String> {
+    let pool_branches: Vec<String> = cfg
         .disks
         .iter()
         .filter(|d| d.role == "pool" && !d.mount_path.trim().is_empty())
         .map(|d| d.mount_path.trim().to_string())
         .collect();
 
-    if branches.is_empty() {
-        return Err("No disks assigned to 'pool' role.".to_string());
+    if pool_branches.is_empty() {
+        return Err("No disks assigned to role 'pool'".to_string());
     }
 
-    let _ = fs::create_dir_all(&clean.pool_mount_path);
+    let _ = fs::create_dir_all(&cfg.pool_mount_path);
     let _ = Command::new("fusermount3")
-        .args(["-u", &clean.pool_mount_path])
+        .args(["-u", &cfg.pool_mount_path])
         .output();
 
-    let branch_arg = branches.join(":");
+    let branches_arg = pool_branches.join(":");
     let opts = format!(
-        "category.create={},minfreespace=1G,moveonenospc=true,allow_other,use_ino,ignorepponrename=true",
-        clean.merge_policy
+        "category.create={},allow_other,use_ino,minfreespace=1G,moveonenospc=true",
+        cfg.merge_policy
     );
 
     let out = Command::new("mergerfs")
-        .args(["-o", &opts, &branch_arg, &clean.pool_mount_path])
+        .args(["-o", &opts, &branches_arg, &cfg.pool_mount_path])
         .output()
-        .map_err(|e| format!("Failed to execute mergerfs: {e}"))?;
+        .map_err(|e| format!("Failed to run mergerfs: {e}"))?;
 
     if !out.status.success() {
         return Err(format!(
@@ -216,118 +173,88 @@ pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String
     }
 
     Ok(format!(
-        "Mounted mergerfs pool at {} ({} branch(es), policy={})",
-        clean.pool_mount_path,
-        branches.len(),
-        clean.merge_policy
+        "Mounted mergerfs pool ({} disk(s)) at {}",
+        pool_branches.len(),
+        cfg.pool_mount_path
     ))
 }
 
-/// Generates /etc/snapraid.conf from disks assigned "parity" and "pool" roles.
-pub fn write_snapraid_config(settings: &CyanGridSettings) -> Result<String, String> {
-    let clean = settings.clone().normalized();
-
-    let parity_disks: Vec<String> = clean
+pub fn write_snapraid_config(cfg: &CyanGridSettings) -> Result<String, String> {
+    let parity_disks: Vec<String> = cfg
         .disks
         .iter()
         .filter(|d| d.role == "parity" && !d.mount_path.trim().is_empty())
         .map(|d| d.mount_path.trim().trim_end_matches('/').to_string())
         .collect();
 
-    let data_disks: Vec<String> = clean
+    let data_disks: Vec<String> = cfg
         .disks
         .iter()
         .filter(|d| d.role == "pool" && !d.mount_path.trim().is_empty())
         .map(|d| d.mount_path.trim().trim_end_matches('/').to_string())
         .collect();
 
-    if parity_disks.is_empty() {
-        return Err("No disks assigned to 'parity' role; skipping /etc/snapraid.conf.".to_string());
-    }
-    if data_disks.is_empty() {
-        return Err("No disks assigned to 'pool' role for SnapRAID data.".to_string());
+    if parity_disks.is_empty() || data_disks.is_empty() {
+        return Err("SnapRAID requires at least 1 parity disk and 1 pool disk".to_string());
     }
 
-    let mut conf = String::from("# Auto-generated by CyanGrid — Designed by Cyan Tech\n\n");
-
-    #[cfg(target_pointer_width = "32")]
-    conf.push_str("blocksize 512\n\n");
-
+    let mut conf = String::from("# Auto-generated by CyanGrid\n");
     for (idx, p) in parity_disks.iter().enumerate() {
-        let _ = fs::create_dir_all(p);
         if idx == 0 {
             conf.push_str(&format!("parity {p}/snapraid.parity\n"));
         } else {
             conf.push_str(&format!("{}-parity {p}/snapraid.{}-parity\n", idx + 1, idx + 1));
         }
     }
-    conf.push('\n');
 
-    let _ = fs::create_dir_all("/var/lib/cyangrid");
     conf.push_str("content /var/lib/cyangrid/snapraid.content\n");
-    for d in &data_disks {
-        let _ = fs::create_dir_all(d);
-        conf.push_str(&format!("content {d}/snapraid.content\n"));
-    }
-    conf.push('\n');
-
     for (idx, d) in data_disks.iter().enumerate() {
+        conf.push_str(&format!("content {d}/snapraid.content\n"));
         conf.push_str(&format!("data d{} {d}/\n", idx + 1));
     }
-    conf.push('\n');
 
-    conf.push_str("exclude *.unrecoverable\n");
-    conf.push_str("exclude /tmp/\n");
-    conf.push_str("exclude /lost+found/\n");
-    conf.push_str("exclude *.!sync\n");
-    conf.push_str("exclude .AppleDouble\n");
-    conf.push_str("exclude ._AppleDouble\n");
-    conf.push_str("exclude .DS_Store\n");
+    // Use larger 512 KiB blocksize on 32-bit nodes to stay well within low RAM limits
+    if cfg!(target_pointer_width = "32") {
+        conf.push_str("blocksize 512\n");
+    }
 
-    fs::write("/etc/snapraid.conf", &conf)
+    conf.push_str("exclude *.unrecoverable\nexclude /tmp/\nexclude /lost+found/\nexclude .RecycleBin/\n");
+
+    let _ = fs::create_dir_all("/var/lib/cyangrid");
+    fs::write("/etc/snapraid.conf", conf)
         .map_err(|e| format!("Failed to write /etc/snapraid.conf: {e}"))?;
 
     Ok(format!(
-        "Generated /etc/snapraid.conf ({} parity, {} data disk(s))",
+        "Wrote /etc/snapraid.conf ({} parity, {} data)",
         parity_disks.len(),
         data_disks.len()
     ))
 }
 
-pub fn run_snapraid_cmd(action: &str) -> Result<String, String> {
-    let allowed = ["sync", "scrub", "status", "diff"];
-    if !allowed.contains(&action) {
-        return Err(format!("Unsupported SnapRAID action: {action}"));
+pub fn run_snapraid_cmd(subcmd: &str) -> Result<String, String> {
+    if !["sync", "status", "scrub", "diff"].contains(&subcmd) {
+        return Err(format!("Unsupported snapraid command: {subcmd}"));
     }
-
-    let mut args = vec![action];
-    if action == "scrub" {
-        args.extend(["-p", "10", "-o", "7"]);
-    }
-
-    let output = Command::new("snapraid")
-        .args(&args)
+    let out = Command::new("snapraid")
+        .arg(subcmd)
         .output()
-        .map_err(|e| format!("Failed to run snapraid {action}: {e}"))?;
+        .map_err(|e| format!("Failed to run snapraid {subcmd}: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
         return Err(format!(
-            "snapraid {action} failed: {} {}",
+            "snapraid {subcmd} failed: {} {}",
             stdout.trim(),
             stderr.trim()
         ));
     }
-
-    Ok(format!("snapraid {action} completed:\n{}", stdout.trim()))
+    Ok(stdout.trim().to_string())
 }
 
-/// Rebuilds a failed SnapRAID data disk (e.g. "d1") from local parity.
 pub fn run_snapraid_fix(disk_name: &str) -> Result<String, String> {
     let clean = disk_name.trim();
-    if !clean.starts_with('d') || clean.len() < 2 || !clean[1..].chars().all(|c| c.is_ascii_digit()) {
+    if !clean.starts_with('d') || !clean[1..].chars().all(|c| c.is_ascii_digit()) {
         return Err("Disk name must be a SnapRAID data ID like 'd1' or 'd2'".to_string());
     }
 
@@ -349,9 +276,33 @@ pub fn run_snapraid_fix(disk_name: &str) -> Result<String, String> {
     Ok(format!("snapraid fix {clean} completed:\n{}", stdout.trim()))
 }
 
+fn validate_block_device(dev: &str) -> Result<(), String> {
+    if !dev.starts_with("/dev/") || dev.contains("..") || dev.contains(' ') {
+        return Err(format!("Invalid block device path: {dev}"));
+    }
+    Ok(())
+}
+
+fn output_stdout(out: &std::process::Output) -> Vec<u8> {
+    if !out.stdout.is_empty() {
+        out.stdout.clone()
+    } else {
+        out.stderr.clone()
+    }
+}
+
 pub fn format_drive_ext4(device: &str, label: &str) -> Result<String, String> {
     validate_block_device(device)?;
-    let final_label = sanitize_label(label);
+    let safe_label: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let final_label = if safe_label.is_empty() {
+        "cyangrid_disk".to_string()
+    } else {
+        safe_label
+    };
 
     let out = Command::new("mkfs.ext4")
         .args(["-F", "-L", &final_label, device])
@@ -372,7 +323,10 @@ pub fn format_drive_ext4(device: &str, label: &str) -> Result<String, String> {
 }
 
 pub fn evacuate_drive(mount_path: &str) -> Result<String, String> {
-    let mp = validate_disk_mount(mount_path)?;
+    let mp = mount_path.trim().trim_end_matches('/');
+    if !mp.starts_with("/mnt/disks/") {
+        return Err("Evacuate only allows drives mounted under /mnt/disks/".to_string());
+    }
 
     let out = Command::new("rsync")
         .args([
@@ -391,18 +345,10 @@ pub fn evacuate_drive(mount_path: &str) -> Result<String, String> {
         ));
     }
 
-    let _ = Command::new("umount").arg(&mp).output();
+    let _ = Command::new("umount").arg(mp).output();
     Ok(format!(
         "Evacuated {mp} into /mnt/cyangrid/cluster and unmounted safely."
     ))
-}
-
-fn output_stdout(out: &std::process::Output) -> Vec<u8> {
-    if !out.stdout.is_empty() {
-        out.stdout.clone()
-    } else {
-        out.stderr.clone()
-    }
 }
 
 pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
@@ -425,7 +371,13 @@ pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
 
 pub fn set_disk_spindown(device: &str, minutes: u16) -> Result<String, String> {
     validate_block_device(device)?;
-    let code = hdparm_spindown_code(minutes);
+    let code = if minutes == 0 {
+        "0".to_string()
+    } else if minutes <= 20 {
+        ((minutes * 12).clamp(1, 240)).to_string()
+    } else {
+        "241".to_string()
+    };
 
     let out = Command::new("hdparm")
         .args(["-S", &code, device])
