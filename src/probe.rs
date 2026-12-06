@@ -61,19 +61,18 @@ pub fn probe_gpus() -> Vec<GpuCaps> {
     gpus
 }
 
-fn probe_smart_health(device: &str) -> (String, Option<i32>, Option<u64>) {
-    // -n standby avoids waking up spun-down vintage drives
+fn probe_smart_health(device: &str) -> (String, Option<i32>, Option<u64>, Option<u64>, bool) {
     let output = match Command::new("smartctl")
         .args(["--json", "-a", "-n", "standby", device])
         .output()
     {
         Ok(o) => o,
-        Err(_) => return ("unknown".to_string(), None, None),
+        Err(_) => return ("unknown".to_string(), None, None, None, false),
     };
 
     let json: serde_json::Value = match serde_json::from_slice(&output.stdout) {
         Ok(v) => v,
-        Err(_) => return ("unknown".to_string(), None, None),
+        Err(_) => return ("unknown".to_string(), None, None, None, false),
     };
 
     let temp_c = json
@@ -98,33 +97,36 @@ fn probe_smart_health(device: &str) -> (String, Option<i32>, Option<u64>) {
         None => "unknown".to_string(),
     };
 
-    // Flag warning early on high temp or reallocated/pending sectors
-    if health == "healthy" {
-        if let Some(t) = temp_c {
-            if t >= 48 {
-                health = "warning".to_string();
+    let mut reallocated: Option<u64> = None;
+    let mut bad_sectors = false;
+
+    if let Some(table) = json
+        .get("ata_smart_attributes")
+        .and_then(|a| a.get("table"))
+        .and_then(|t| t.as_array())
+    {
+        for attr in table {
+            let id = attr.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let raw = attr
+                .get("raw")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if id == 5 {
+                reallocated = Some(raw);
             }
-        }
-        if let Some(table) = json
-            .get("ata_smart_attributes")
-            .and_then(|a| a.get("table"))
-            .and_then(|t| t.as_array())
-        {
-            for attr in table {
-                let id = attr.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                let raw = attr
-                    .get("raw")
-                    .and_then(|r| r.get("value"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if (id == 5 || id == 197 || id == 198) && raw > 0 {
-                    health = "warning".to_string();
-                }
+            if (id == 5 || id == 197 || id == 198) && raw > 0 {
+                bad_sectors = true;
             }
         }
     }
 
-    (health, temp_c, power_on_hours)
+    if health == "healthy" && (bad_sectors || temp_c.unwrap_or(0) >= 48) {
+        health = "warning".to_string();
+    }
+
+    let aging = bad_sectors || power_on_hours.unwrap_or(0) >= 40_000;
+    (health, temp_c, power_on_hours, reallocated, aging)
 }
 
 /// Probes all physical block devices via lsblk + smartctl (cached 60s).
@@ -205,7 +207,8 @@ pub fn collect_drives_cached() -> Vec<DriveInfo> {
                         .cloned()
                         .unwrap_or_else(|| "ignore".to_string());
                     let used_pct = usage_map.get(&mount_path).copied().unwrap_or(0);
-                    let (health, temp_c, power_on_hours) = probe_smart_health(&device);
+                    let (health, temp_c, power_on_hours, reallocated_sectors, aging) =
+                        probe_smart_health(&device);
 
                     result.push(DriveInfo {
                         device,
@@ -217,6 +220,8 @@ pub fn collect_drives_cached() -> Vec<DriveInfo> {
                         health,
                         temp_c,
                         power_on_hours,
+                        reallocated_sectors,
+                        aging,
                     });
                 }
             }
