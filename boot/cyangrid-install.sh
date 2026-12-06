@@ -1,68 +1,144 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[ "$(id -u)" -ne 0 ] && { echo "Run as root: sudo cyangrid-install"; exit 1; }
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
-SQUASHFS="/run/live/medium/live/filesystem.squashfs"
-[ ! -f "$SQUASHFS" ] && { echo "Boot from the CyanGrid ISO to install."; exit 1; }
+echo "========================================================"
+echo "  CyanGrid Installer — Designed by Cyan Tech"
+echo "========================================================"
 
-mapfile -t DISKS < <(lsblk -dnpo NAME,SIZE,MODEL | awk '$1 !~ /loop|sr|ram/ {print $1 " " $2 "_" $3}')
-[ ${#DISKS[@]} -eq 0 ] && { echo "No installable disks found."; exit 1; }
-
-MENU_ARGS=()
-for item in "${DISKS[@]}"; do
-  MENU_ARGS+=("${item%% *}" "${item#* }")
-done
-
-TARGET_DISK="$(whiptail --title "CyanGrid Bare-Metal Installer" \
-  --menu "Select target disk (ALL DATA WILL BE ERASED):" 16 68 6 \
-  "${MENU_ARGS[@]}" 3>&1 1>&2 2>&3)"
-
-whiptail --title "Confirm Wipe" --yesno "Erase ${TARGET_DISK} and install CyanGrid OS?" 9 60 || exit 0
-
-parted -s "$TARGET_DISK" mklabel gpt
-parted -s "$TARGET_DISK" mkpart bios_grub 1MiB 3MiB
-parted -s "$TARGET_DISK" set 1 bios_grub on
-parted -s "$TARGET_DISK" mkpart EFI fat32 3MiB 515MiB
-parted -s "$TARGET_DISK" set 2 esp on
-parted -s "$TARGET_DISK" mkpart cyangrid_root ext4 515MiB 100%
-partprobe "$TARGET_DISK"
-sleep 2
-
-if [[ "$TARGET_DISK" == *"nvme"* || "$TARGET_DISK" == *"mmcblk"* ]]; then
-  EFI_PART="${TARGET_DISK}p2"; ROOT_PART="${TARGET_DISK}p3"
+# 1. Install system build, Vulkan, storage (mergerfs + SnapRAID + NFS), and SMART packages
+if command -v apt-get >/dev/null 2>&1; then
+  echo "[1/6] Installing system dependencies via apt..."
+  sudo apt-get update -y
+  sudo apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    build-essential \
+    pkg-config \
+    libvulkan1 \
+    libvulkan-dev \
+    libudev-dev \
+    fuse3 \
+    mergerfs \
+    snapraid \
+    smartmontools \
+    nfs-kernel-server \
+    nfs-common \
+    iproute2 \
+    iputils-ping \
+    whiptail \
+    python3
 else
-  EFI_PART="${TARGET_DISK}2"; ROOT_PART="${TARGET_DISK}3"
+  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, and NFS are installed manually."
 fi
 
-mkfs.vfat -F32 "$EFI_PART"
-mkfs.ext4 -F -L cyangrid-root "$ROOT_PART"
+# 2. Bootstrap Rust toolchain if missing
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  echo "[2/6] Rust not found. Installing rustup & stable toolchain..."
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+  export PATH="$HOME/.cargo/bin:$PATH"
+else
+  echo "[2/6] Found Rust: $(rustc --version)"
+fi
 
-MNT="/mnt/cyangrid-install"
-mkdir -p "$MNT"
-mount "$ROOT_PART" "$MNT"
-mkdir -p "$MNT/boot/efi"
-mount "$EFI_PART" "$MNT/boot/efi"
+# 3. Compile CyanGrid release binary
+echo "[3/6] Building CyanGrid (--release)..."
+cd "$REPO_DIR"
+cargo build --release
 
-unsquashfs -f -d "$MNT" "$SQUASHFS"
+# 4. Install binary, helper scripts, and systemd services
+echo "[4/6] Installing binaries and boot services..."
+sudo mkdir -p \
+  /usr/local/bin \
+  /etc/cyangrid \
+  /var/lib/cyangrid \
+  /etc/systemd/system \
+  /etc/systemd/network \
+  /mnt/disks \
+  /mnt/cyangrid/pool \
+  /mnt/cyangrid/cache \
+  /mnt/cyangrid/cluster \
+  /mnt/cyangrid/peers
 
-ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
-EFI_UUID="$(blkid -s UUID -o value "$EFI_PART")"
-cat > "$MNT/etc/fstab" <<EOF
-UUID=${ROOT_UUID} / ext4 errors=remount-ro 0 1
-UUID=${EFI_UUID} /boot/efi vfat umask=0077 0 1
-EOF
+sudo install -m 0755 "$REPO_DIR/target/release/cyangrid" /usr/local/bin/cyangrid
 
-for d in dev proc sys run; do mount --bind "/$d" "$MNT/$d"; done
-chroot "$MNT" /bin/bash -c "
-  set -e
-  if [ -d /sys/firmware/efi ]; then
-    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=CyanGrid --recheck || true
+for pair in \
+  "boot/launch-settings.sh:/usr/local/bin/cyangrid-settings:0755" \
+  "boot/cyangrid-boot-init.sh:/usr/local/bin/cyangrid-boot-init:0755" \
+  "boot/cyangrid-cluster-storage.sh:/usr/local/bin/cyangrid-cluster-storage:0755" \
+  "boot/cyangrid-run.sh:/usr/local/bin/cyangrid-run:0755" \
+  "boot/cyangrid-install.sh:/usr/local/bin/cyangrid-install:0755" \
+  "boot/cyangrid.service:/etc/systemd/system/cyangrid.service:0644" \
+  "boot/cyangrid-hotkey.service:/etc/systemd/system/cyangrid-hotkey.service:0644" \
+  "boot/cyangrid-storage.service:/etc/systemd/system/cyangrid-storage.service:0644" \
+  "boot/cyangrid-snapraid.service:/etc/systemd/system/cyangrid-snapraid.service:0644" \
+  "boot/cyangrid-snapraid.timer:/etc/systemd/system/cyangrid-snapraid.timer:0644" \
+  "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
+do
+  SRC="${pair%%:*}"
+  REST="${pair#*:}"
+  DST="${REST%%:*}"
+  MODE="${REST#*:}"
+  if [ -f "$REPO_DIR/$SRC" ]; then
+    sudo install -m "$MODE" "$REPO_DIR/$SRC" "$DST"
   fi
-  grub-install --target=i386-pc '${TARGET_DISK}' || true
-  update-grub
-"
-for d in run sys proc dev; do umount -lf "$MNT/$d" || true; done
-umount -lf "$MNT/boot/efi" "$MNT" || true
+done
 
-whiptail --title "Complete" --msgbox "CyanGrid OS installed on ${TARGET_DISK}. Remove USB and reboot." 9 58
+# 5. Configure FUSE (allow_other for mergerfs) and default config
+echo "[5/6] Configuring FUSE and default CyanGrid settings..."
+if [ -f /etc/fuse.conf ]; then
+  sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
+  if ! grep -q '^user_allow_other' /etc/fuse.conf; then
+    echo "user_allow_other" | sudo tee -a /etc/fuse.conf >/dev/null
+  fi
+else
+  echo "user_allow_other" | sudo tee /etc/fuse.conf >/dev/null
+fi
+
+CFG_FILE="/etc/cyangrid/cyangrid-config.json"
+if [ ! -f "$CFG_FILE" ]; then
+  NODE_HOST="$(hostname -s 2>/dev/null || echo cyangrid-node)"
+  sudo tee "$CFG_FILE" >/dev/null <<EOF
+{
+  "node_name": "${NODE_HOST}",
+  "node_role": "node",
+  "cluster_token": "",
+  "resource_cap_pct": 90,
+  "task_port": 7421,
+  "web_port": 7422,
+  "default_cpu_end": 10000000,
+  "auto_install_rust": true,
+  "hotkey_combo": "Ctrl+Alt+S (or F2)",
+  "pool_mount_path": "/mnt/cyangrid/pool",
+  "cache_mount_path": "/mnt/cyangrid/cache",
+  "merge_policy": "mfs",
+  "disks": []
+}
+EOF
+fi
+
+# 6. Enable and start services
+echo "[6/6] Enabling systemd services..."
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now nfs-server || true
+  sudo systemctl enable --now cyangrid.service || true
+  sudo systemctl enable --now cyangrid-storage.service || true
+  sudo systemctl enable --now cyangrid-snapraid.timer || true
+fi
+
+IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+IP_ADDR="${IP_ADDR:-127.0.0.1}"
+
+echo "========================================================"
+echo "  CyanGrid Installation Complete!"
+echo "========================================================"
+echo "  Web Console    : http://${IP_ADDR}:7422"
+echo "  Local Pool     : /mnt/cyangrid/pool"
+echo "  Cluster Drive  : /mnt/cyangrid/cluster"
+echo "  Config File    : ${CFG_FILE}"
+echo "  Settings Menu  : sudo cyangrid-settings"
+echo "  Manual Run     : CYANGRID_CONFIG_PATH=${CFG_FILE} cyangrid"
+echo "========================================================"
