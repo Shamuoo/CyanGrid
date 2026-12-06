@@ -1,4 +1,4 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind, TaskResult};
+use crate::manifest::{ComputeTask, JobRecord, NodeManifest, TaskKind, TaskResult};
 use crate::settings::load_settings;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
@@ -159,10 +159,26 @@ pub fn execute_task_local(task: ComputeTask, local: &Arc<Mutex<NodeManifest>>) -
             }
         }
         TaskKind::SumSquaresRange { start, end } => {
-            let sum: u128 = (start..end)
-                .into_par_iter()
-                .map(|i| (i as u128) * (i as u128))
-                .sum();
+            let settings = load_settings();
+            let allowed = settings.allowed_cpu_threads(manifest_snapshot.cpu_cores);
+            let sum: u128 = rayon::ThreadPoolBuilder::new()
+                .num_threads(allowed)
+                .build()
+                .map(|pool| {
+                    pool.install(|| {
+                        (start..end)
+                            .into_par_iter()
+                            .map(|i| (i as u128) * (i as u128))
+                            .sum()
+                    })
+                })
+                .unwrap_or_else(|_| {
+                    (start..end)
+                        .into_par_iter()
+                        .map(|i| (i as u128) * (i as u128))
+                        .sum()
+                });
+
             TaskResult {
                 task_id: task.task_id,
                 node_id,
@@ -357,7 +373,11 @@ pub fn pick_least_busy_node(local: &NodeManifest, peers: &[NodeManifest]) -> Nod
         candidates.push(local);
     }
     if candidates.is_empty() {
-        candidates.extend(peers.iter().filter(|p| !p.draining && p.node_role != "storage"));
+        candidates.extend(
+            peers
+                .iter()
+                .filter(|p| !p.draining && p.node_role != "storage"),
+        );
         if !local.draining && local.node_role != "storage" {
             candidates.push(local);
         }
@@ -367,4 +387,132 @@ pub fn pick_least_busy_node(local: &NodeManifest, peers: &[NodeManifest]) -> Nod
         .min_by(|a, b| a.cpu_usage_pct.total_cmp(&b.cpu_usage_pct))
         .cloned()
         .unwrap_or_else(|| local.clone())
+}
+
+fn node_compute_weight(m: &NodeManifest) -> u64 {
+    if m.draining || m.node_role == "storage" {
+        return 0;
+    }
+    let arch_mult: u64 = match m.arch.as_str() {
+        "x86_64" => 10,
+        "aarch64" => 7,
+        "x86" => 2,
+        _ => 4,
+    };
+    let role_mult: u64 = if m.node_role == "terminal" { 6 } else { 10 };
+    let idle_pct = (100.0 - m.cpu_usage_pct.clamp(0.0, 95.0)) as u64;
+    ((m.cpu_cores as u64).max(1) * arch_mult * role_mult * idle_pct.max(10)) / 100
+}
+
+/// Splits a CPU range proportionally across eligible nodes and retries failed chunks automatically.
+pub async fn dispatch_weighted_cpu_job(
+    end: u64,
+    local: Arc<Mutex<NodeManifest>>,
+    peers: Vec<NodeManifest>,
+) -> JobRecord {
+    let started = Instant::now();
+    let job_id = format!("job-{}", &Uuid::new_v4().to_string()[..8]);
+    let local_m = local.lock().unwrap().clone();
+
+    let mut workers: Vec<(NodeManifest, u64)> = Vec::new();
+    let lw = node_compute_weight(&local_m);
+    if lw > 0 {
+        workers.push((local_m.clone(), lw));
+    }
+    for p in peers {
+        let pw = node_compute_weight(&p);
+        if pw > 0 {
+            workers.push((p, pw));
+        }
+    }
+    if workers.is_empty() {
+        workers.push((local_m.clone(), 1));
+    }
+
+    let total_weight: u64 = workers.iter().map(|(_, w)| *w).sum::<u64>().max(1);
+    let mut cursor: u64 = 0;
+    let mut handles = Vec::new();
+    let mut assigned_labels = Vec::new();
+
+    for (idx, (node, weight)) in workers.iter().enumerate() {
+        let chunk_end = if idx + 1 == workers.len() {
+            end
+        } else {
+            let share = ((end as u128 * *weight as u128) / total_weight as u128) as u64;
+            (cursor + share).min(end)
+        };
+        if cursor >= chunk_end {
+            continue;
+        }
+        let range = (cursor, chunk_end);
+        cursor = chunk_end;
+
+        let pct = (((range.1 - range.0) as f64 / end.max(1) as f64) * 100.0).round() as u64;
+        assigned_labels.push(format!("{} ({}%)", node.node_id, pct));
+
+        let node_clone = node.clone();
+        let local_addr = local_m.addr.clone();
+        let local_ref = Arc::clone(&local);
+        let tid = format!("{job_id}-c{idx}");
+
+        handles.push(tokio::spawn(async move {
+            let task = ComputeTask {
+                task_id: tid,
+                kind: TaskKind::SumSquaresRange {
+                    start: range.0,
+                    end: range.1,
+                },
+                token: None,
+            };
+            if node_clone.addr == local_addr {
+                let r = tokio::task::spawn_blocking(move || execute_task_local(task, &local_ref))
+                    .await
+                    .unwrap();
+                Ok((r.value, range))
+            } else {
+                match send_task_to_peer(&node_clone.addr, &task).await {
+                    Ok(r) => Ok((r.value, range)),
+                    Err(_) => Err(range),
+                }
+            }
+        }));
+    }
+
+    let mut total_sum: u128 = 0;
+    let mut failovers: u32 = 0;
+
+    for h in handles {
+        match h.await {
+            Ok(Ok((val, _))) => total_sum = total_sum.wrapping_add(val),
+            Ok(Err(failed_range)) => {
+                failovers += 1;
+                let retry_task = ComputeTask {
+                    task_id: format!("{job_id}-failover-{failovers}"),
+                    kind: TaskKind::SumSquaresRange {
+                        start: failed_range.0,
+                        end: failed_range.1,
+                    },
+                    token: None,
+                };
+                let local_ref = Arc::clone(&local);
+                if let Ok(r) =
+                    tokio::task::spawn_blocking(move || execute_task_local(retry_task, &local_ref))
+                        .await
+                {
+                    total_sum = total_sum.wrapping_add(r.value);
+                }
+            }
+            Err(_) => failovers += 1,
+        }
+    }
+
+    JobRecord {
+        job_id,
+        kind: format!("Weighted CPU (0..{end})"),
+        status: "completed".to_string(),
+        nodes_used: assigned_labels,
+        failovers,
+        duration_ms: started.elapsed().as_millis() as u64,
+        summary: format!("sum={total_sum} (failovers={failovers})"),
+    }
 }
