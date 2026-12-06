@@ -96,6 +96,7 @@ for pair in \
   "boot/cyangrid-run.sh:usr/local/bin/cyangrid-run:0755" \
   "boot/cyangrid-install.sh:usr/local/bin/cyangrid-install:0755" \
   "boot/cyangrid-update.sh:usr/local/bin/cyangrid-update:0755" \
+  "boot/cyangrid-join.sh:usr/local/bin/cyangrid-join:0755" \
   "boot/cyangrid-automount.sh:usr/local/bin/cyangrid-automount:0755" \
   "boot/cyangrid-snapraid-sync.sh:usr/local/bin/cyangrid-snapraid-sync:0755" \
   "boot/cyangrid-smb-setup.sh:usr/local/bin/cyangrid-smb-setup:0755" \
