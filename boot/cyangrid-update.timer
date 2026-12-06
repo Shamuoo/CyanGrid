@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for CyanGrid GitHub Releases Every 6 Hours
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=6h
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
