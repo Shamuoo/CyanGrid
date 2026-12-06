@@ -16,13 +16,13 @@ pub struct CyanGridSettings {
     #[serde(default)]
     pub location: String,
     #[serde(default)]
-    pub node_role: String, // "node" or "terminal"
+    pub node_role: String, // "node", "storage", or "terminal"
     #[serde(default)]
     pub cluster_token: String,
     #[serde(default)]
-    pub github_repo: String, // e.g. "YourUser/CyanGrid"
+    pub github_repo: String,
     #[serde(default)]
-    pub github_token: String, // Optional PAT (contents:read) for private repos
+    pub github_token: String,
     pub resource_cap_pct: u8,
     pub task_port: u16,
     pub web_port: u16,
@@ -62,9 +62,9 @@ impl Default for CyanGridSettings {
 impl CyanGridSettings {
     pub fn normalized(mut self) -> Self {
         self.resource_cap_pct = self.resource_cap_pct.clamp(10, 95);
-    if !["node", "terminal", "storage"].contains(&self.node_role.as_str()) {
-        self.node_role = "node".to_string();
-    }
+        if !["node", "terminal", "storage"].contains(&self.node_role.as_str()) {
+            self.node_role = "node".to_string();
+        }
         if self.pool_mount_path.trim().is_empty() {
             self.pool_mount_path = "/mnt/cyangrid/pool".to_string();
         }
@@ -130,8 +130,55 @@ pub fn save_settings(settings: &CyanGridSettings) -> Result<(), String> {
     fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+pub fn validate_block_device(dev: &str) -> Result<(), String> {
+    if !dev.starts_with("/dev/")
+        || dev.contains("..")
+        || !dev
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-')
+    {
+        return Err(format!("Invalid block device path: {dev}"));
+    }
+    Ok(())
+}
+
+pub fn validate_disk_mount(mp: &str) -> Result<String, String> {
+    let clean = mp.trim().trim_end_matches('/').to_string();
+    if !clean.starts_with("/mnt/disks/")
+        || clean.contains("..")
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-')
+    {
+        return Err("Mount path must be a safe path under /mnt/disks/".to_string());
+    }
+    Ok(clean)
+}
+
+pub fn sanitize_label(label: &str) -> String {
+    let safe: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    if safe.is_empty() {
+        "cyangrid_disk".to_string()
+    } else {
+        safe
+    }
+}
+
+pub fn hdparm_spindown_code(minutes: u16) -> String {
+    if minutes == 0 {
+        "0".to_string()
+    } else if minutes <= 20 {
+        ((minutes * 12).clamp(1, 240)).to_string()
+    } else {
+        "241".to_string()
+    }
+}
+
 /// Mounts all disks assigned role "pool" into `pool_mount_path` via mergerfs.
-/// Parity and cache disks are strictly excluded.
 pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String> {
     let clean = settings.clone().normalized();
     let branches: Vec<String> = clean
@@ -151,7 +198,6 @@ pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String
         .output();
 
     let branch_arg = branches.join(":");
-    // minfreespace=1G + moveonenospc=true keeps small vintage drives usable without mid-copy errors
     let opts = format!(
         "category.create={},minfreespace=1G,moveonenospc=true,allow_other,use_ino,ignorepponrename=true",
         clean.merge_policy
@@ -178,7 +224,6 @@ pub fn mount_mergerfs_pool(settings: &CyanGridSettings) -> Result<String, String
 }
 
 /// Generates /etc/snapraid.conf from disks assigned "parity" and "pool" roles.
-/// Uses blocksize 512 automatically on 32-bit systems to keep RAM usage low.
 pub fn write_snapraid_config(settings: &CyanGridSettings) -> Result<String, String> {
     let clean = settings.clone().normalized();
 
@@ -249,7 +294,6 @@ pub fn write_snapraid_config(settings: &CyanGridSettings) -> Result<String, Stri
     ))
 }
 
-/// Runs a SnapRAID command ("sync", "scrub", "status", "diff") on the local node.
 pub fn run_snapraid_cmd(action: &str) -> Result<String, String> {
     let allowed = ["sync", "scrub", "status", "diff"];
     if !allowed.contains(&action) {
@@ -279,26 +323,35 @@ pub fn run_snapraid_cmd(action: &str) -> Result<String, String> {
 
     Ok(format!("snapraid {action} completed:\n{}", stdout.trim()))
 }
-fn validate_block_device(dev: &str) -> Result<(), String> {
-    if !dev.starts_with("/dev/") || dev.contains("..") || dev.contains(' ') {
-        return Err(format!("Invalid block device path: {dev}"));
+
+/// Rebuilds a failed SnapRAID data disk (e.g. "d1") from local parity.
+pub fn run_snapraid_fix(disk_name: &str) -> Result<String, String> {
+    let clean = disk_name.trim();
+    if !clean.starts_with('d') || clean.len() < 2 || !clean[1..].chars().all(|c| c.is_ascii_digit()) {
+        return Err("Disk name must be a SnapRAID data ID like 'd1' or 'd2'".to_string());
     }
-    Ok(())
+
+    let _ = fs::create_dir_all("/var/lib/cyangrid");
+    let out = Command::new("snapraid")
+        .args(["-d", clean, "-l", "/var/lib/cyangrid/fix.log", "fix"])
+        .output()
+        .map_err(|e| format!("Failed to run snapraid fix: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "snapraid fix {clean} failed: {} {}",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    Ok(format!("snapraid fix {clean} completed:\n{}", stdout.trim()))
 }
 
-/// Formats a blank/unmounted drive as ext4 with a label and runs cyangrid-automount.
 pub fn format_drive_ext4(device: &str, label: &str) -> Result<String, String> {
     validate_block_device(device)?;
-    let safe_label: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let final_label = if safe_label.is_empty() {
-        "cyangrid_disk".to_string()
-    } else {
-        safe_label
-    };
+    let final_label = sanitize_label(label);
 
     let out = Command::new("mkfs.ext4")
         .args(["-F", "-L", &final_label, device])
@@ -313,15 +366,13 @@ pub fn format_drive_ext4(device: &str, label: &str) -> Result<String, String> {
     }
 
     let _ = Command::new("/usr/local/bin/cyangrid-automount").output();
-    Ok(format!("Formatted {device} as ext4 (label={final_label}) and mounted under /mnt/disks/"))
+    Ok(format!(
+        "Formatted {device} as ext4 (label={final_label}) and mounted under /mnt/disks/"
+    ))
 }
 
-/// Evacuates all files from a failing disk's mount path into /mnt/cyangrid/cluster, then unmounts it.
 pub fn evacuate_drive(mount_path: &str) -> Result<String, String> {
-    let mp = mount_path.trim().trim_end_matches('/');
-    if !mp.starts_with("/mnt/disks/") {
-        return Err("Evacuate only allows drives mounted under /mnt/disks/".to_string());
-    }
+    let mp = validate_disk_mount(mount_path)?;
 
     let out = Command::new("rsync")
         .args([
@@ -340,11 +391,20 @@ pub fn evacuate_drive(mount_path: &str) -> Result<String, String> {
         ));
     }
 
-    let _ = Command::new("umount").arg(mp).output();
-    Ok(format!("Evacuated {mp} into /mnt/cyangrid/cluster and unmounted safely."))
+    let _ = Command::new("umount").arg(&mp).output();
+    Ok(format!(
+        "Evacuated {mp} into /mnt/cyangrid/cluster and unmounted safely."
+    ))
 }
 
-/// Triggers a S.M.A.R.T. self-test ("short" or "long") on a local block device.
+fn output_stdout(out: &std::process::Output) -> Vec<u8> {
+    if !out.stdout.is_empty() {
+        out.stdout.clone()
+    } else {
+        out.stderr.clone()
+    }
+}
+
 pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
     validate_block_device(device)?;
     if mode != "short" && mode != "long" {
@@ -357,28 +417,15 @@ pub fn run_smart_test(device: &str, mode: &str) -> Result<String, String> {
 
     let raw = output_stdout(&out);
     let stdout = String::from_utf8_lossy(&raw);
-    Ok(format!("Started SMART {mode} test on {device}:\n{}", stdout.trim()))
+    Ok(format!(
+        "Started SMART {mode} test on {device}:\n{}",
+        stdout.trim()
+    ))
 }
 
-fn output_stdout(out: &std::process::Output) -> Vec<u8> {
-    if !out.stdout.is_empty() {
-        out.stdout.clone()
-    } else {
-        out.stderr.clone()
-    }
-}
-
-/// Sets idle spin-down timeout on a vintage HDD via hdparm (e.g. 20 minutes -> -S 240).
 pub fn set_disk_spindown(device: &str, minutes: u16) -> Result<String, String> {
     validate_block_device(device)?;
-    // hdparm -S: 1..240 = value * 5 seconds (240 = 20 min); 241 = 30 min; 0 = disabled
-    let code = if minutes == 0 {
-        "0".to_string()
-    } else if minutes <= 20 {
-        ((minutes * 12).clamp(1, 240)).to_string()
-    } else {
-        "241".to_string()
-    };
+    let code = hdparm_spindown_code(minutes);
 
     let out = Command::new("hdparm")
         .args(["-S", &code, device])
@@ -391,5 +438,7 @@ pub fn set_disk_spindown(device: &str, minutes: u16) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(format!("Set idle spin-down on {device} to {minutes} min (hdparm -S {code})"))
+    Ok(format!(
+        "Set idle spin-down on {device} to {minutes} min (hdparm -S {code})"
+    ))
 }
