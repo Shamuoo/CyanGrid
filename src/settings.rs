@@ -14,6 +14,8 @@ pub struct CyanGridSettings {
     #[serde(default)]
     pub node_name: String,
     #[serde(default)]
+    pub location: String,
+    #[serde(default)]
     pub node_role: String, // "node" or "terminal"
     #[serde(default)]
     pub cluster_token: String,
@@ -38,6 +40,7 @@ impl Default for CyanGridSettings {
     fn default() -> Self {
         Self {
             node_name: String::new(),
+            location: String::new(),
             node_role: "node".to_string(),
             cluster_token: String::new(),
             github_repo: String::new(),
@@ -59,9 +62,9 @@ impl Default for CyanGridSettings {
 impl CyanGridSettings {
     pub fn normalized(mut self) -> Self {
         self.resource_cap_pct = self.resource_cap_pct.clamp(10, 95);
-        if self.node_role != "node" && self.node_role != "terminal" {
-            self.node_role = "node".to_string();
-        }
+    if !["node", "terminal", "storage"].contains(&self.node_role.as_str()) {
+        self.node_role = "node".to_string();
+    }
         if self.pool_mount_path.trim().is_empty() {
             self.pool_mount_path = "/mnt/cyangrid/pool".to_string();
         }
