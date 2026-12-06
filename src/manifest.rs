@@ -50,6 +50,10 @@ pub struct NodeManifest {
     pub node_role: String,
     #[serde(default)]
     pub drives: Vec<DriveInfo>,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
