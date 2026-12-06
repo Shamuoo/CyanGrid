@@ -60,13 +60,12 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CyanGrid — Node & OTA Settings</title>
+  <title>CyanGrid — Node Settings</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; display: flex; justify-content: center; margin: 0; padding: 24px; }
+    body { font-family: system-ui, sans-serif; background: #0b1120; color: #e2e8f0; display: flex; justify-content: center; padding: 24px; margin: 0; }
     .box { width: 100%; max-width: 520px; background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 22px; }
-    h1 { color: #38bdf8; margin: 0 0 6px; font-size: 1.35rem; }
-    .sub { color: #94a3b8; font-size: 0.85rem; margin-bottom: 16px; }
-    label { display: block; font-size: 0.84rem; color: #cbd5e1; margin: 12px 0 4px; font-weight: 600; }
+    h1 { color: #38bdf8; margin-top: 0; font-size: 1.35rem; }
+    label { display: block; font-size: 0.85rem; color: #cbd5e1; margin: 12px 0 4px; font-weight: 600; }
     input, select { width: 100%; box-sizing: border-box; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 9px; font-size: 0.92rem; }
     .actions { display: flex; gap: 10px; margin-top: 18px; }
     button, a { flex: 1; text-align: center; text-decoration: none; padding: 10px; border-radius: 6px; font-weight: 600; border: none; cursor: pointer; font-size: 0.92rem; }
@@ -75,42 +74,33 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
     a { background: #334155; color: #e2e8f0; }
     a:hover { background: #475569; }
     #msg { margin-top: 12px; color: #6ee7b7; font-size: 0.88rem; min-height: 1.2em; }
-    footer { margin-top: 18px; text-align: right; color: #64748b; font-size: 0.78rem; }
+    footer { margin-top: 18px; color: #64748b; font-size: 0.78rem; text-align: center; }
   </style>
 </head>
 <body>
   <div class="box">
     <h1>CyanGrid Node Settings</h1>
-    <div class="sub">Configure node identity, security token, storage policy, and GitHub OTA updates.</div>
-
-    <label for="node_name">Node Name</label>
+    <label>Node Name</label>
     <input id="node_name" type="text" placeholder="e.g. vintage-nas-1" />
-
-    <label for="node_role">Node Role</label>
+    <label>Node Role</label>
     <select id="node_role">
       <option value="node">Node OS (Headless Worker)</option>
       <option value="terminal">Terminal OS (Desktop)</option>
     </select>
-
-    <label for="cluster_token">Cluster Security Token (blank = open LAN)</label>
+    <label>Cluster Security Token (blank = open LAN)</label>
     <input id="cluster_token" type="password" placeholder="Optional shared secret" />
-
-    <label for="github_repo">GitHub Repo for OTA Updates (e.g. YourUser/CyanGrid)</label>
+    <label>GitHub Repo for OTA Updates (e.g. YourUser/CyanGrid)</label>
     <input id="github_repo" type="text" placeholder="owner/CyanGrid" />
-
-    <label for="github_token">GitHub Token (optional, contents:read for private repos)</label>
+    <label>GitHub Token (optional, contents:read for private repos)</label>
     <input id="github_token" type="password" placeholder="github_pat_..." />
-
-    <label for="merge_policy">Storage Merge Policy (mergerfs)</label>
+    <label>Storage Merge Policy (mergerfs)</label>
     <select id="merge_policy">
       <option value="mfs">Most Free Space (mfs)</option>
       <option value="epmfs">Existing Path, Most Free Space (epmfs)</option>
       <option value="ff">First Found (ff)</option>
     </select>
-
-    <label for="resource_cap_pct">Resource Cap % (10–95)</label>
+    <label>Resource Cap % (10–95)</label>
     <input id="resource_cap_pct" type="number" min="10" max="95" value="90" />
-
     <div class="actions">
       <button onclick="save()">Save Settings</button>
       <a href="/">Back to Console</a>
@@ -118,14 +108,12 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
     <div id="msg"></div>
     <footer>Designed by Cyan Tech</footer>
   </div>
-
   <script>
     let cfg = {};
     async function load() {
       cfg = await (await fetch('/api/settings')).json();
-      for (const k of ['node_name', 'node_role', 'cluster_token', 'github_repo', 'github_token', 'merge_policy', 'resource_cap_pct']) {
-        const el = document.getElementById(k);
-        if (el) el.value = cfg[k] ?? '';
+      for (const k of ['node_name','node_role','cluster_token','github_repo','github_token','merge_policy','resource_cap_pct']) {
+        if (document.getElementById(k)) document.getElementById(k).value = cfg[k] ?? '';
       }
     }
     async function save() {
@@ -158,16 +146,529 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CyanGrid — Cluster & Storage Console</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 20px; }
+    body { font-family: system-ui, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 20px; }
     h1 { color: #38bdf8; margin: 0 0 6px; }
     h2 { color: #e2e8f0; font-size: 1.05rem; margin-top: 0; }
-    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
-    .nav-link { color: #38bdf8; text-decoration: none; font-weight: 600; background: #1e293b; border: 1px solid #334155; padding: 8px 12px; border-radius: 6px; font-size: 0.88rem; }
-    .nav-link:hover { background: #334155; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    .topbar a { color: #38bdf8; text-decoration: none; font-weight: 600; background: #1e293b; border: 1px solid #334155; padding: 8px 12px; border-radius: 6px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 20px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 18px; }
     .big { font-size: 1.5rem; font-weight: 700; color: #38bdf8; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
-    input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; font-size: 0.88rem; }
+    input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 7px 10px; }
     button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
-    button:hover { background: #0369a1
+    button:hover { background: #0369a1; }
+    button.mini { padding: 3px 7px; font-size: 0.74rem; background: #334155; border-color: #475569; }
+    button.mini:hover { background: #475569; }
+    button.warn { background: #b45309; border-color: #b45309; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
+    pre { background: #0f172a; padding: 10px; border-radius: 6px; max-height: 220px; overflow: auto; font-size: 0.82rem; }
+    footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid #1e293b; color: #64748b; font-size: 0.78rem; text-align: right; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>CyanGrid Cluster Console</h1>
+    <a href="/settings">⚙ Node & GitHub OTA Settings</a>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div>Total Nodes</div><div class="big" id="tot-nodes">1</div></div>
+    <div class="card"><div>Combined CPU Cores</div><div class="big" id="tot-cores">0</div></div>
+    <div class="card"><div>Combined Free RAM</div><div class="big" id="tot-ram">0 MB</div></div>
+    <div class="card"><div>Combined Free Storage</div><div class="big" id="tot-storage">0 GB</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Cluster Drive Rack & Health (<span id="drive-count">0</span> drives)</h2>
+    <div id="drive-rack" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;"></div>
+  </div>
+
+  <div class="card">
+    <h2>Local Storage Pool (mergerfs) & Parity (SnapRAID)</h2>
+    <div class="row">
+      <input id="disk-path" type="text" placeholder="Mount path (e.g. /mnt/disks/disk1)" style="width:260px" />
+      <select id="disk-role">
+        <option value="pool">Data Pool (mergerfs + SnapRAID)</option>
+        <option value="parity">Parity Disk (SnapRAID only)</option>
+        <option value="cache">Cache Disk</option>
+        <option value="ignore">Ignore</option>
+      </select>
+      <button onclick="addDisk()">Add Disk & Apply</button>
+      <button onclick="snapraidAction('sync')">Run SnapRAID Sync</button>
+      <button onclick="snapraidAction('status')">SnapRAID Status</button>
+    </div>
+    <div id="disk-list" style="font-size:0.85rem;color:#94a3b8;"></div>
+  </div>
+
+  <div class="card">
+    <h2>Connected Devices</h2>
+    <div class="row">
+      <input id="peer-addr" type="text" placeholder="Peer IP:7421 (e.g. 192.168.1.41:7421)" style="width:260px" />
+      <button onclick="linkPeer()">Link Peer</button>
+      <button onclick="clearPeers()">Clear Peers</button>
+      <button onclick="updateCluster()" style="background:#0f766e;border-color:#0f766e;">Update All Nodes (GitHub)</button>
+    </div>
+    <table>
+      <thead><tr><th>Node</th><th>Role</th><th>Arch</th><th>Link / Ping</th><th>CPU</th><th>RAM Free</th><th>Storage Free</th></tr></thead>
+      <tbody id="nodes-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Run Cluster Task</h2>
+    <div class="row">
+      <select id="task-kind">
+        <option value="shell">Linux Command</option>
+        <option value="cpu">CPU Compute</option>
+        <option value="gpu">GPU Compute</option>
+      </select>
+      <select id="task-target">
+        <option value="auto">Auto (Least Busy Node)</option>
+        <option value="all">All Connected Nodes</option>
+      </select>
+      <input id="task-cmd" type="text" placeholder="Command (e.g. df -h /mnt/cyangrid/cluster)" style="flex:1;min-width:220px" />
+      <button onclick="submitTask()">Run</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Logs</h2>
+    <pre id="logs"></pre>
+  </div>
+
+  <footer>Designed by Cyan Tech</footer>
+
+  <script>
+    let currentSettings = null;
+
+    async function refresh() {
+      const [statusRes, settingsRes] = await Promise.all([
+        fetch('/api/status'),
+        fetch('/api/settings')
+      ]);
+      const data = await statusRes.json();
+      currentSettings = await settingsRes.json();
+
+      const allDevices = [data.local, ...(data.peers || [])];
+      document.getElementById('tot-nodes').textContent = allDevices.length;
+      document.getElementById('tot-cores').textContent = allDevices.reduce((a, d) => a + (d.cpu_cores || 0), 0);
+      document.getElementById('tot-ram').textContent = allDevices.reduce((a, d) => a + (d.ram_free_mb || 0), 0) + ' MB';
+      const storageGb = Math.round(allDevices.reduce((a, d) => a + (d.storage_free_mb || 0), 0) / 1024);
+      document.getElementById('tot-storage').textContent = storageGb + ' GB';
+
+      const rack = document.getElementById('drive-rack');
+      rack.innerHTML = '';
+      let totalDrives = 0;
+
+      for (const node of allDevices) {
+        const isLocal = node.node_id === data.local.node_id;
+        const drives = Array.isArray(node.drives) ? node.drives : [];
+        totalDrives += drives.length;
+        const box = document.createElement('div');
+        box.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;';
+        box.innerHTML = `<div style="font-weight:700;color:#38bdf8;margin-bottom:8px;">${node.node_id} <span style="color:#64748b;font-weight:400;">(${node.arch})</span></div>`;
+
+        if (!drives.length) {
+          box.innerHTML += '<div style="color:#64748b;font-size:0.82rem;">No drives reported</div>';
+        } else {
+          for (const dr of drives) {
+            const color = dr.health === 'failing' ? '#ef4444'
+                        : dr.health === 'warning' ? '#f59e0b'
+                        : dr.role === 'parity'    ? '#a855f7'
+                        : '#10b981';
+            const temp = dr.temp_c != null ? `${dr.temp_c}°C` : '—';
+            const hrs = dr.power_on_hours != null ? `${dr.power_on_hours.toLocaleString()}h` : '—';
+            const actions = isLocal ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+                <button class="mini" onclick="smartTest('${dr.device}','short')">SMART Short</button>
+                <button class="mini" onclick="spindown('${dr.device}',20)">Spin-Down 20m</button>
+                ${dr.mount_path && dr.mount_path.startsWith('/mnt/disks/')
+                  ? `<button class="mini warn" onclick="evacuateDrive('${dr.mount_path}')">Evacuate</button>`
+                  : (!dr.mount_path ? `<button class="mini warn" onclick="formatDrive('${dr.device}')">Format ext4</button>` : '')}
+              </div>` : '';
+
+            box.innerHTML += `
+              <div style="border-left:4px solid ${color};background:#1e293b;padding:8px 10px;border-radius:6px;margin-bottom:8px;font-size:0.82rem;">
+                <div style="display:flex;justify-content:space-between;">
+                  <b>${dr.device} (${dr.size_gb} GB)</b>
+                  <span style="color:${color};font-weight:700;text-transform:uppercase;">${dr.role} • ${dr.health}</span>
+                </div>
+                <div style="color:#94a3b8;margin:3px 0;">${dr.model || 'Unknown'} • ${temp} • ${hrs}${dr.mount_path ? ' • ' + dr.mount_path : ''}</div>
+                <div style="background:#0f172a;height:6px;border-radius:3px;overflow:hidden;">
+                  <div style="background:${color};height:100%;width:${dr.used_pct || 0}%;"></div>
+                </div>
+                ${actions}
+              </div>`;
+          }
+        }
+        rack.appendChild(box);
+      }
+      document.getElementById('drive-count').textContent = totalDrives;
+
+      const tbody = document.getElementById('nodes-body');
+      tbody.innerHTML = allDevices.map(d => `
+        <tr>
+          <td><b>${d.node_id}</b><br><span style="color:#64748b;font-size:0.78rem;">${d.addr}</span></td>
+          <td>${d.node_role || 'node'}</td>
+          <td>${d.arch}</td>
+          <td>${d.link_type || 'local'} (${d.rtt_ms ?? 0}ms)</td>
+          <td>${d.cpu_cores}c (${Math.round(d.cpu_usage_pct || 0)}%)</td>
+          <td>${d.ram_free_mb} MB</td>
+          <td>${Math.round((d.storage_free_mb || 0) / 1024)} GB</td>
+        </tr>`).join('');
+
+      document.getElementById('disk-list').textContent =
+        'Configured disks: ' + JSON.stringify(currentSettings.disks || []);
+      document.getElementById('logs').textContent = (data.logs || []).join('\n');
+    }
+
+    async function smartTest(device, mode) {
+      const r = await fetch('/api/disks/smart-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device, mode })
+      });
+      alert(await r.text());
+    }
+
+    async function spindown(device, minutes) {
+      const r = await fetch('/api/disks/spindown', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device, minutes })
+      });
+      alert(await r.text());
+    }
+
+    async function formatDrive(device) {
+      const label = prompt(`ERASE ALL DATA on ${device} and format as ext4?\nEnter disk label (e.g. vintage_200g):`, 'cyangrid_disk');
+      if (!label) return;
+      const r = await fetch('/api/disks/format', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device, label })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function evacuateDrive(mount_path) {
+      if (!confirm(`Move all files off ${mount_path} into /mnt/cyangrid/cluster and unmount it?`)) return;
+      const r = await fetch('/api/disks/evacuate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mount_path })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function addDisk() {
+      const mount_path = document.getElementById('disk-path').value.trim();
+      const role = document.getElementById('disk-role').value;
+      if (!mount_path || !currentSettings) return;
+      currentSettings.disks = (currentSettings.disks || []).filter(d => d.mount_path !== mount_path);
+      currentSettings.disks.push({ mount_path, role });
+      const r = await fetch('/api/pool', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentSettings)
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function snapraidAction(action) {
+      const url = action === 'sync' ? '/api/snapraid/sync' : '/api/snapraid/status';
+      const method = action === 'sync' ? 'POST' : 'GET';
+      const r = await fetch(url, { method });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function linkPeer() {
+      const addr = document.getElementById('peer-addr').value.trim();
+      if (!addr) return;
+      const r = await fetch('/api/link', { method: 'POST', body: addr });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function clearPeers() {
+      const r = await fetch('/api/clear-peers', { method: 'POST' });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function updateCluster() {
+      if (!confirm('Pull latest GitHub release and rolling-restart all nodes?')) return;
+      const r = await fetch('/api/update-cluster', { method: 'POST' });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function submitTask() {
+      const payload = {
+        kind: document.getElementById('task-kind').value,
+        target: document.getElementById('task-target').value,
+        cmd: document.getElementById('task-cmd').value.trim() || null
+      };
+      const r = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    refresh();
+    setInterval(refresh, 4000);
+  </script>
+</body>
+</html>"##;
+
+pub async fn start_web_server(
+    port: u16,
+    local: Arc<Mutex<NodeManifest>>,
+    peers: Arc<Mutex<HashMap<String, NodeManifest>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+) {
+    let listener = match TcpListener::bind(format!("0.0.0.0:{port}")).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[WEB] Failed to bind port {port}: {e}");
+            return;
+        }
+    };
+    println!("[WEB] Dashboard listening on http://0.0.0.0:{port}");
+
+    loop {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let local_ref = Arc::clone(&local);
+            let peers_ref = Arc::clone(&peers);
+            let logs_ref = Arc::clone(&logs);
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = req.lines();
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                let (status, content_type, resp_body) = match (method, path) {
+                    ("GET", "/") => ("200 OK", "text/html; charset=utf-8", DASHBOARD_HTML.to_string()),
+                    ("GET", "/settings") => ("200 OK", "text/html; charset=utf-8", SETTINGS_HTML.to_string()),
+                    ("GET", "/api/status") => {
+                        let local_m = local_ref.lock().unwrap().clone();
+                        let peer_list: Vec<NodeManifest> =
+                            peers_ref.lock().unwrap().values().cloned().collect();
+                        let log_list = logs_ref.lock().unwrap().clone();
+                        let json = serde_json::json!({
+                            "local": local_m,
+                            "peers": peer_list,
+                            "logs": log_list
+                        });
+                        ("200 OK", "application/json", json.to_string())
+                    }
+                    ("GET", "/api/settings") => {
+                        let s = load_settings();
+                        ("200 OK", "application/json", serde_json::to_string(&s).unwrap_or_default())
+                    }
+                    ("POST", "/api/settings") => match serde_json::from_str::<CyanGridSettings>(body) {
+                        Ok(new_cfg) => match save_settings(&new_cfg) {
+                            Ok(()) => {
+                                push_log(&logs_ref, "Saved node settings".to_string());
+                                ("200 OK", "text/plain", "Settings saved.".to_string())
+                            }
+                            Err(e) => ("500 Internal Server Error", "text/plain", e),
+                        },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/pool") => match serde_json::from_str::<CyanGridSettings>(body) {
+                        Ok(new_cfg) => {
+                            let clean = new_cfg.normalized();
+                            let _ = save_settings(&clean);
+                            let mut msgs = Vec::new();
+                            match mount_mergerfs_pool(&clean) {
+                                Ok(m) => msgs.push(m),
+                                Err(e) => msgs.push(format!("mergerfs: {e}")),
+                            }
+                            match write_snapraid_config(&clean) {
+                                Ok(m) => msgs.push(m),
+                                Err(e) => msgs.push(format!("snapraid: {e}")),
+                            }
+                            let joined = msgs.join(" | ");
+                            push_log(&logs_ref, joined.clone());
+                            ("200 OK", "text/plain", joined)
+                        }
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/snapraid/sync") => match run_snapraid_cmd("sync") {
+                        Ok(msg) => {
+                            push_log(&logs_ref, "SnapRAID sync completed".to_string());
+                            ("200 OK", "text/plain", msg)
+                        }
+                        Err(err) => {
+                            push_log(&logs_ref, format!("SnapRAID sync error: {err}"));
+                            ("400 Bad Request", "text/plain", err)
+                        }
+                    },
+                    ("GET", "/api/snapraid/status") => match run_snapraid_cmd("status") {
+                        Ok(msg) => ("200 OK", "text/plain", msg),
+                        Err(err) => ("400 Bad Request", "text/plain", err),
+                    },
+                    ("POST", "/api/disks/format") => match serde_json::from_str::<FormatDiskRequest>(body) {
+                        Ok(req) => match format_drive_ext4(&req.device, &req.label) {
+                            Ok(msg) => {
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", e),
+                        },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/disks/evacuate") => match serde_json::from_str::<EvacuateDiskRequest>(body) {
+                        Ok(req) => match evacuate_drive(&req.mount_path) {
+                            Ok(msg) => {
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", e),
+                        },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/disks/smart-test") => match serde_json::from_str::<SmartTestRequest>(body) {
+                        Ok(req) => match run_smart_test(&req.device, &req.mode) {
+                            Ok(msg) => {
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", e),
+                        },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/disks/spindown") => match serde_json::from_str::<SpindownRequest>(body) {
+                        Ok(req) => match set_disk_spindown(&req.device, req.minutes) {
+                            Ok(msg) => {
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", e),
+                        },
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                    },
+                    ("POST", "/api/link") => match fetch_peer_manifest(body, "tcp").await {
+                        Ok(m) => {
+                            let id = m.node_id.clone();
+                            peers_ref.lock().unwrap().insert(m.addr.clone(), m);
+                            let msg = format!("Linked peer {id} ({body})");
+                            push_log(&logs_ref, msg.clone());
+                            ("200 OK", "text/plain", msg)
+                        }
+                        Err(e) => ("400 Bad Request", "text/plain", e),
+                    },
+                    ("POST", "/api/clear-peers") => {
+                        peers_ref.lock().unwrap().clear();
+                        let msg = "Cleared connected peers list".to_string();
+                        push_log(&logs_ref, msg.clone());
+                        ("200 OK", "text/plain", msg)
+                    }
+                    ("POST", "/api/update-cluster") => {
+                        let peer_list: Vec<NodeManifest> =
+                            peers_ref.lock().unwrap().values().cloned().collect();
+                        let task = ComputeTask {
+                            task_id: format!("ota-{}", &Uuid::new_v4().to_string()[..8]),
+                            kind: TaskKind::ShellCommand {
+                                cmd: "sudo /usr/local/bin/cyangrid-update".to_string(),
+                                work_dir: None,
+                            },
+                            token: None,
+                        };
+                        let mut results = Vec::new();
+                        for p in peer_list {
+                            match send_task_to_peer(&p.addr, &task).await {
+                                Ok(r) => results.push(format!("{}: {}", p.node_id, r.output.unwrap_or_default())),
+                                Err(e) => results.push(format!("{}: {e}", p.node_id)),
+                            }
+                        }
+                        let local_res = execute_task_local(task, &local_ref);
+                        results.push(format!("local: {}", local_res.output.unwrap_or_default()));
+                        let out = results.join("\n");
+                        push_log(&logs_ref, out.clone());
+                        ("200 OK", "text/plain", out)
+                    }
+                    ("POST", "/api/tasks") => match serde_json::from_str::<TaskRequest>(body) {
+                        Ok(tr) => {
+                            let kind = match tr.kind.as_str() {
+                                "cpu" => TaskKind::SumSquaresRange {
+                                    start: 0,
+                                    end: tr.end.unwrap_or(10_000_000),
+                                },
+                                "gpu" => TaskKind::GpuScaleAdd {
+                                    count: 65536,
+                                    scale: 3,
+                                    bias: 7,
+                                    gpu_index: None,
+                                },
+                                _ => TaskKind::ShellCommand {
+                                    cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
+                                    work_dir: tr.work_dir,
+                                },
+                            };
+                            let task = ComputeTask {
+                                task_id: format!("task-{}", &Uuid::new_v4().to_string()[..8]),
+                                kind,
+                                token: None,
+                            };
+                            let local_m = local_ref.lock().unwrap().clone();
+                            let peer_list: Vec<NodeManifest> =
+                                peers_ref.lock().unwrap().values().cloned().collect();
+
+                            let target_node = pick_least_busy_node(&local_m, &peer_list);
+                            let res = if tr.target == "all" {
+                                let mut out = Vec::new();
+                                let lr = execute_task_local(task.clone(), &local_ref);
+                                out.push(format!("{}: {}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string())));
+                                for p in peer_list {
+                                    if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
+                                        out.push(format!("{}: {}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())));
+                                    }
+                                }
+                                out.join("\n")
+                            } else if target_node.addr == local_m.addr {
+                                let lr = execute_task_local(task, &local_ref);
+                                format!("{}: {}", lr.node_id, lr.output.unwrap_or_else(|| lr.value.to_string()))
+                            } else {
+                                match send_task_to_peer(&target_node.addr, &task).await {
+                                    Ok(pr) => format!("{}: {}", pr.node_id, pr.output.unwrap_or_else(|| pr.value.to_string())),
+                                    Err(e) => e,
+                                }
+                            };
+                            push_log(&logs_ref, res.clone());
+                            ("200 OK", "text/plain", res)
+                        }
+                        Err(e) => ("400 Bad Request", "text/plain", format!("Invalid task JSON: {e}")),
+                    },
+                    _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
+                };
+
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(resp_body.as_bytes()).await;
+            });
+        }
+    }
+}
