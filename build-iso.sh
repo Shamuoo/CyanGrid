@@ -74,6 +74,7 @@ else
   BIN_PATH="$REPO_DIR/target-i386/i686-unknown-linux-gnu/release/cyangrid"
 fi
 
+echo "[CyanGrid ISO] Bootstrapping Debian $DEBIAN_SUITE ($TARGET_ARCH) rootfs..."
 if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo debootstrap --arch=arm64 --foreign --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
   QEMU_BIN="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
@@ -85,7 +86,19 @@ else
   sudo debootstrap --arch="$TARGET_ARCH" --variant=minbase "$DEBIAN_SUITE" "$ROOTFS_DIR" http://deb.debian.org/debian
 fi
 
-sudo mkdir -p "$ROOTFS_DIR/usr/local/bin" "$ROOTFS_DIR/etc/systemd/system" "$ROOTFS_DIR/etc/systemd/network" "$ROOTFS_DIR/etc/cyangrid"
+echo "[CyanGrid ISO] Copying CyanGrid binary, scripts, and boot services..."
+sudo mkdir -p \
+  "$ROOTFS_DIR/usr/local/bin" \
+  "$ROOTFS_DIR/etc/systemd/system" \
+  "$ROOTFS_DIR/etc/systemd/network" \
+  "$ROOTFS_DIR/etc/cyangrid" \
+  "$ROOTFS_DIR/var/lib/cyangrid" \
+  "$ROOTFS_DIR/mnt/disks" \
+  "$ROOTFS_DIR/mnt/cyangrid/pool" \
+  "$ROOTFS_DIR/mnt/cyangrid/cache" \
+  "$ROOTFS_DIR/mnt/cyangrid/cluster" \
+  "$ROOTFS_DIR/mnt/cyangrid/peers"
+
 sudo cp "$BIN_PATH" "$ROOTFS_DIR/usr/local/bin/cyangrid"
 sudo chmod 0755 "$ROOTFS_DIR/usr/local/bin/cyangrid"
 
@@ -102,9 +115,12 @@ for pair in \
   "boot/cyangrid-smb-setup.sh:usr/local/bin/cyangrid-smb-setup:0755" \
   "boot/cyangrid-cache-mover.sh:usr/local/bin/cyangrid-cache-mover:0755" \
   "boot/cyangrid-time-sync.sh:usr/local/bin/cyangrid-time-sync:0755" \
-  "boot/cyangrid-hotkey.service:etc/systemd/system/cyangrid-hotkey.service:0644" \
-  "boot/10-cyangrid-eth.network:etc/systemd/network/10-cyangrid-eth.network:0644" \
+  "boot/cyangrid-docker-deploy.sh:usr/local/bin/cyangrid-docker-deploy:0755" \
+  "boot/cyangrid-wol-enable.sh:usr/local/bin/cyangrid-wol-enable:0755" \
+  "boot/cyangrid-drive-lifecycle.sh:usr/local/bin/cyangrid-drive-lifecycle:0755" \
+  "boot/cyangrid-hw-probe.sh:usr/local/bin/cyangrid-hw-probe:0755" \
   "boot/cyangrid.service:etc/systemd/system/cyangrid.service:0644" \
+  "boot/cyangrid-hotkey.service:etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:etc/systemd/system/cyangrid-storage.service:0644" \
   "boot/cyangrid-automount.service:etc/systemd/system/cyangrid-automount.service:0644" \
   "boot/cyangrid-snapraid.service:etc/systemd/system/cyangrid-snapraid.service:0644" \
@@ -112,17 +128,22 @@ for pair in \
   "boot/cyangrid-cache-mover.service:etc/systemd/system/cyangrid-cache-mover.service:0644" \
   "boot/cyangrid-cache-mover.timer:etc/systemd/system/cyangrid-cache-mover.timer:0644" \
   "boot/cyangrid-time-sync.service:etc/systemd/system/cyangrid-time-sync.service:0644" \
+  "boot/cyangrid-wol-enable.service:etc/systemd/system/cyangrid-wol-enable.service:0644" \
   "boot/cyangrid-update.service:etc/systemd/system/cyangrid-update.service:0644" \
-  "boot/cyangrid-docker-deploy.sh:usr/local/bin/cyangrid-docker-deploy:0755" \
-  "boot/cyangrid-update.timer:etc/systemd/system/cyangrid-update.timer:0644"
+  "boot/cyangrid-update.timer:etc/systemd/system/cyangrid-update.timer:0644" \
+  "boot/10-cyangrid-eth.network:etc/systemd/network/10-cyangrid-eth.network:0644"
 do
-  SRC="${pair%%:*}"; REST="${pair#*:}"; DST="${REST%%:*}"; MODE="${REST#*:}"
+  SRC="${pair%%:*}"
+  REST="${pair#*:}"
+  DST="${REST%%:*}"
+  MODE="${REST#*:}"
   if [ -f "$REPO_DIR/$SRC" ]; then
     sudo cp "$REPO_DIR/$SRC" "$ROOTFS_DIR/$DST"
     sudo chmod "$MODE" "$ROOTFS_DIR/$DST"
   fi
 done
 
+echo "[CyanGrid ISO] Installing $KERNEL_PKG, firmware, NAS tools, and edition packages..."
 sudo tee "$ROOTFS_DIR/tmp/setup-chroot.sh" >/dev/null <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -135,17 +156,52 @@ sed -i 's/main$/main contrib non-free-firmware/' /etc/apt/sources.list || true
 
 apt-get update
 apt-get install -y --no-install-recommends \
-  ${KERNEL_PKG} live-boot systemd systemd-sysv dbus sudo \
-  firmware-linux-free firmware-realtek firmware-misc-nonfree \
-  ca-certificates curl libvulkan1 mesa-vulkan-drivers libudev1 \
-  fuse3 mergerfs snapraid smartmontools hdparm rsync samba \
-  zram-tools systemd-timesyncd \
-  iproute2 iputils-ping whiptail python3 \
-  nfs-kernel-server nfs-common parted dosfstools e2fsprogs squashfs-tools grub2-common ${CHROOT_GRUB_PKG}
+  ${KERNEL_PKG} \
+  ${CHROOT_GRUB_PKG} \
+  live-boot \
+  systemd \
+  systemd-sysv \
+  dbus \
+  firmware-linux-free \
+  firmware-realtek \
+  firmware-misc-nonfree \
+  ca-certificates \
+  curl \
+  libvulkan1 \
+  mesa-vulkan-drivers \
+  libudev1 \
+  fuse3 \
+  mergerfs \
+  snapraid \
+  smartmontools \
+  hdparm \
+  rsync \
+  samba \
+  nfs-kernel-server \
+  nfs-common \
+  ethtool \
+  pciutils \
+  usbutils \
+  zram-tools \
+  systemd-timesyncd \
+  parted \
+  dosfstools \
+  e2fsprogs \
+  squashfs-tools \
+  grub2-common \
+  iproute2 \
+  iputils-ping \
+  whiptail \
+  python3
 
-mkdir -p /etc/cyangrid /var/lib/cyangrid /mnt/disks /mnt/cyangrid/pool /mnt/cyangrid/cache /mnt/cyangrid/cluster /mnt/cyangrid/peers
+apt-get install -y --no-install-recommends mergerfs-tools 2>/dev/null || true
+
+# Enable allow_other for mergerfs pools
 if [ -f /etc/fuse.conf ]; then
   sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
+  if ! grep -q '^user_allow_other' /etc/fuse.conf; then
+    echo "user_allow_other" >> /etc/fuse.conf
+  fi
 else
   echo "user_allow_other" > /etc/fuse.conf
 fi
@@ -163,6 +219,7 @@ vm.page-cluster=0
 vm.vfs_cache_pressure=50
 SYSCTL
 
+# Write edition-specific default config
 if [ "${EDITION}" = "terminal" ]; then
   DEFAULT_CAP=70
 else
@@ -177,7 +234,7 @@ cat > /etc/cyangrid/cyangrid-config.json <<CFG
   "cluster_token": "",
   "github_repo": "Shamuoo/CyanGrid",
   "github_token": "",
-  "resource_cap_pct": \${DEFAULT_CAP},
+  "resource_cap_pct": ${DEFAULT_CAP},
   "task_port": 7421,
   "web_port": 7422,
   "default_cpu_end": 10000000,
@@ -190,14 +247,19 @@ cat > /etc/cyangrid/cyangrid-config.json <<CFG
 }
 CFG
 
-if [ -x /usr/local/bin/cyangrid-smb-setup ]; then
-  /usr/local/bin/cyangrid-smb-setup || true
-fi
-
 if [ "${EDITION}" = "terminal" ]; then
   apt-get install -y --no-install-recommends \
-    xorg xfce4 xfce4-terminal thunar lightdm lightdm-gtk-greeter \
-    network-manager-gnome firefox-esr calamares calamares-settings-debian
+    xorg \
+    xfce4 \
+    xfce4-terminal \
+    thunar \
+    lightdm \
+    lightdm-gtk-greeter \
+    network-manager-gnome \
+    firefox-esr \
+    calamares \
+    calamares-settings-debian \
+    sudo
 
   if ! id -u cyangrid >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo,video,render cyangrid
@@ -245,6 +307,7 @@ DESK3
 [Desktop Entry]
 Type=Application
 Name=Install CyanGrid OS
+Comment=Install CyanGrid Terminal OS permanently to your hard drive
 Exec=sudo calamares
 Icon=drive-harddisk
 Terminal=false
@@ -274,10 +337,11 @@ systemctl enable systemd-networkd || true
 systemctl enable zramswap || true
 systemctl enable systemd-timesyncd || true
 systemctl enable cyangrid-time-sync.service || true
+systemctl enable cyangrid-wol-enable.service || true
+systemctl enable nfs-server || true
 systemctl enable cyangrid-automount.service || true
 systemctl enable cyangrid.service || true
 systemctl enable cyangrid-hotkey.service || true
-systemctl enable nfs-server || true
 systemctl enable cyangrid-storage.service || true
 systemctl enable cyangrid-snapraid.timer || true
 systemctl enable cyangrid-cache-mover.timer || true
@@ -294,26 +358,28 @@ if [ "$TARGET_ARCH" = "arm64" ]; then
   sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-aarch64-static" "$ROOTFS_DIR/usr/bin/qemu-aarch64"
 fi
 
+echo "[CyanGrid ISO] Extracting kernel and initrd for GRUB..."
 KERNEL_SRC="$(ls -1 "$ROOTFS_DIR"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_SRC="$(ls -1 "$ROOTFS_DIR"/boot/initrd.img-* | sort -V | tail -n 1)"
 sudo cp "$KERNEL_SRC" "$ISO_ROOT/live/vmlinuz"
 sudo cp "$INITRD_SRC" "$ISO_ROOT/live/initrd.img"
 
+echo "[CyanGrid ISO] Writing GRUB bootloader menu..."
 cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 set default=0
 set timeout=5
 
-menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Standard Boot" {
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH} — Auto-Cluster)" {
     linux /live/vmlinuz boot=live quiet
     initrd /live/initrd.img
 }
 
-menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Safe Mode (Vintage BIOS / AGP / Non-PAE)" {
-    linux /live/vmlinuz boot=live nomodeset acpi=off noapic forcepae
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH} — Vintage Safe Mode: nomodeset acpi=off)" {
+    linux /live/vmlinuz boot=live nomodeset acpi=off noapic nolapic
     initrd /live/initrd.img
 }
 
-menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH}) — Verbose Debug" {
+menuentry "CyanGrid ${EDITION} OS (${TARGET_ARCH} — Verbose Boot / Driver Debug)" {
     linux /live/vmlinuz boot=live
     initrd /live/initrd.img
 }
@@ -324,12 +390,14 @@ menuentry "CyanGrid Boot Settings Menu" {
 }
 EOF
 
+echo "[CyanGrid ISO] Packing rootfs into filesystem.squashfs..."
 sudo mksquashfs "$ROOTFS_DIR" "$ISO_ROOT/live/filesystem.squashfs" -comp xz -e boot
 
+echo "[CyanGrid ISO] Generating bootable ISO at $OUT_ISO..."
 if [ "$TARGET_ARCH" = "arm64" ]; then
-  grub-mkrescue -d "$ROOTFS_DIR/usr/lib/grub/arm64-efi" -o "$OUT_ISO" "$ISO_ROOT"
+  xorriso -as mkisofs -o "$OUT_ISO" -V "CYANGRID_ARM64" -J -R "$ISO_ROOT"
 else
   grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
 fi
 
-echo "[CyanGrid ISO] Created: $OUT_ISO"
+echo "[CyanGrid ISO] Done! Bootable ISO created at: $OUT_ISO"
