@@ -78,7 +78,22 @@ if [ -f /usr/local/bin/cyangrid ]; then
 fi
 
 install -m 0755 "${TMP_DIR}/cyangrid" /usr/local/bin/cyangrid
-for script in cyangrid-cluster-storage cyangrid-run cyangrid-settings cyangrid-join cyangrid-automount cyangrid-snapraid-sync cyangrid-smb-setup cyangrid-cache-mover cyangrid-time-sync cyangrid-update; do
+for script in \
+  cyangrid-cluster-storage \
+  cyangrid-run \
+  cyangrid-settings \
+  cyangrid-join \
+  cyangrid-automount \
+  cyangrid-snapraid-sync \
+  cyangrid-smb-setup \
+  cyangrid-cache-mover \
+  cyangrid-time-sync \
+  cyangrid-docker-deploy \
+  cyangrid-wol-enable \
+  cyangrid-drive-lifecycle \
+  cyangrid-hw-probe \
+  cyangrid-update
+do
   if [ -f "${TMP_DIR}/${script}" ]; then
     install -m 0755 "${TMP_DIR}/${script}" "/usr/local/bin/${script}"
   fi
