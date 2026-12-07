@@ -1,4 +1,4 @@
-use crate::manifest::{ComputeTask, NodeManifest, TaskKind};
+use crate::manifest::{ComputeTask, JobRecord, NodeManifest, TaskKind};
 use crate::settings::{
     load_settings, mount_mergerfs_pool, run_snapraid_cmd, save_settings, write_snapraid_config,
     CyanGridSettings,
@@ -77,17 +77,6 @@ struct WolNode {
 #[derive(Deserialize)]
 struct WolWakeRequest {
     mac: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct JobRecord {
-    job_id: String,
-    kind: String,
-    status: String, // "running", "completed", "failed"
-    nodes_used: Vec<String>,
-    failovers: u32,
-    duration_ms: u64,
-    summary: String,
 }
 
 #[derive(Serialize)]
@@ -324,13 +313,13 @@ fn upsert_wol_node(node_id: String, mac: String, last_ip: String) {
 }
 
 fn compute_node_weight(n: &NodeManifest) -> f64 {
-    let arch_w = match n.arch.as_str() {
+    let arch_w: f64 = match n.arch.as_str() {
         "x86_64" | "amd64" => 10.0,
         "aarch64" | "arm64" => 7.0,
         _ => 2.0, // i386 / x86 / armv7 vintage boxes
     };
-    let role_w = if n.node_role == "terminal" { 0.7 } else { 1.0 };
-    let idle_f = ((100.0 - n.cpu_usage_pct.clamp(0.0, 95.0)).max(10.0)) / 100.0;
+    let role_w: f64 = if n.node_role == "terminal" { 0.7 } else { 1.0 };
+    let idle_f: f64 = ((100.0 - (n.cpu_usage_pct as f64).clamp(0.0, 95.0)).max(10.0)) / 100.0;
     ((n.cpu_cores.max(1) as f64) * arch_w * role_w * idle_f).max(1.0)
 }
 
@@ -1192,7 +1181,14 @@ pub async fn start_web_server(
     local: Arc<Mutex<NodeManifest>>,
     peers: Arc<Mutex<HashMap<String, NodeManifest>>>,
     logs: Arc<Mutex<Vec<String>>>,
+    jobs: Arc<Mutex<Vec<JobRecord>>>,
 ) {
+    if let Ok(mut g) = jobs.lock() {
+        if g.is_empty() {
+            *g = load_jobs();
+        }
+    }
+
     let listener = match TcpListener::bind(format!("0.0.0.0:{port}")).await {
         Ok(l) => l,
         Err(e) => {
@@ -1203,7 +1199,6 @@ pub async fn start_web_server(
     println!("[WEB] Dashboard listening on http://0.0.0.0:{port}");
 
     let draining_nodes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let jobs: Arc<Mutex<Vec<JobRecord>>> = Arc::new(Mutex::new(load_jobs()));
 
     loop {
         if let Ok((mut stream, _)) = listener.accept().await {
@@ -1782,7 +1777,6 @@ pub async fn start_web_server(
                                 let weights: Vec<f64> = eligible.iter().map(compute_node_weight).collect();
                                 let weight_sum: f64 = weights.iter().sum::<f64>().max(1.0);
 
-                                // Slice 0..total_end proportionally by node weight
                                 let mut cursor = 0u64;
                                 let mut slices: Vec<(NodeManifest, u64, u64)> = Vec::new();
                                 for (idx, node) in eligible.iter().enumerate() {
