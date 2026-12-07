@@ -7,11 +7,12 @@ use crate::worker::{
     execute_task_local, fetch_peer_manifest, pick_least_busy_node, send_task_to_peer,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -19,7 +20,7 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 struct TaskRequest {
     kind: String,
-    target: String,
+    target: String, // "weighted", "auto", "all"
     cmd: Option<String>,
     work_dir: Option<String>,
     end: Option<u64>,
@@ -30,6 +31,12 @@ struct PowerRequest {
     target_addr: String,
     action: String, // "reboot", "shutdown", "forget"
     node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DrainRequest {
+    target_addr: String,
+    drain: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +59,14 @@ struct RemoteDriveActionRequest {
     action: String, // "smart-short", "smart-long", "spindown"
 }
 
+#[derive(Deserialize)]
+struct DriveLifecycleRequest {
+    target_addr: String,
+    action: String, // "format", "evacuate", "rebuild", "balance"
+    arg1: Option<String>,
+    arg2: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WolNode {
     node_id: String,
@@ -62,6 +77,17 @@ struct WolNode {
 #[derive(Deserialize)]
 struct WolWakeRequest {
     mac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobRecord {
+    job_id: String,
+    kind: String,
+    status: String, // "running", "completed", "failed"
+    nodes_used: Vec<String>,
+    failovers: u32,
+    duration_ms: u64,
+    summary: String,
 }
 
 #[derive(Serialize)]
@@ -95,6 +121,14 @@ fn is_safe_device_path(dev: &str) -> bool {
         && dev[5..]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_safe_mount_path(path: &str) -> bool {
+    path.starts_with("/mnt/")
+        && !path.contains("..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.')
 }
 
 fn url_decode(input: &str) -> String {
@@ -169,6 +203,45 @@ fn wol_store_path() -> &'static str {
     }
 }
 
+fn jobs_store_path() -> &'static str {
+    if Path::new("/etc/cyangrid").exists() {
+        "/etc/cyangrid/jobs-history.json"
+    } else {
+        "jobs-history.json"
+    }
+}
+
+fn load_jobs() -> Vec<JobRecord> {
+    fs::read_to_string(jobs_store_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<JobRecord>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_jobs(jobs: &[JobRecord]) {
+    let path = jobs_store_path();
+    if let Some(parent) = Path::new(path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(jobs) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn upsert_job(jobs_ref: &Arc<Mutex<Vec<JobRecord>>>, record: JobRecord) {
+    if let Ok(mut list) = jobs_ref.lock() {
+        if let Some(existing) = list.iter_mut().find(|j| j.job_id == record.job_id) {
+            *existing = record;
+        } else {
+            list.insert(0, record);
+            if list.len() > 40 {
+                list.truncate(40);
+            }
+        }
+        save_jobs(&list);
+    }
+}
+
 fn load_wol_nodes() -> Vec<WolNode> {
     let path = wol_store_path();
     fs::read_to_string(path)
@@ -218,7 +291,10 @@ fn send_wol_magic_packet(mac: &str) -> Result<String, String> {
         .send_to(&packet, "255.255.255.255:9")
         .map_err(|e| format!("Failed to send WoL packet: {e}"))?;
 
-    Ok(format!("Sent Wake-on-LAN magic packet to {}", mac.to_uppercase()))
+    Ok(format!(
+        "Sent Wake-on-LAN magic packet to {}",
+        mac.to_uppercase()
+    ))
 }
 
 fn lookup_arp_mac(ip: &str) -> Option<String> {
@@ -245,6 +321,17 @@ fn upsert_wol_node(node_id: String, mac: String, last_ip: String) {
         last_ip,
     });
     let _ = save_wol_nodes(&list);
+}
+
+fn compute_node_weight(n: &NodeManifest) -> f64 {
+    let arch_w = match n.arch.as_str() {
+        "x86_64" | "amd64" => 10.0,
+        "aarch64" | "arm64" => 7.0,
+        _ => 2.0, // i386 / x86 / armv7 vintage boxes
+    };
+    let role_w = if n.node_role == "terminal" { 0.7 } else { 1.0 };
+    let idle_f = ((100.0 - n.cpu_usage_pct.clamp(0.0, 95.0)).max(10.0)) / 100.0;
+    ((n.cpu_cores.max(1) as f64) * arch_w * role_w * idle_f).max(1.0)
 }
 
 async fn run_shell_on_target(
@@ -400,6 +487,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; }
     .badge-up { background: #064e3b; color: #34d399; }
     .badge-down { background: #450a0a; color: #f87171; }
+    .badge-warn { background: #78350f; color: #fde68a; }
     .badge-loc { background: #1e3a8a; color: #93c5fd; margin-left: 5px; }
     a { color: #38bdf8; text-decoration: none; }
     footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid #1e293b; color: #64748b; font-size: 0.78rem; text-align: right; }
@@ -416,12 +504,13 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <div class="layout-bar">
     <strong style="color:#e2e8f0;">Widgets:</strong>
     <label><input type="checkbox" checked onchange="toggleCard('sec-nodes', this.checked)" id="chk-sec-nodes" /> Devices</label>
+    <label><input type="checkbox" checked onchange="toggleCard('sec-jobs', this.checked)" id="chk-sec-jobs" /> Jobs & Scheduler</label>
+    <label><input type="checkbox" checked onchange="toggleCard('sec-drives', this.checked)" id="chk-sec-drives" /> Drive Lifecycle</label>
+    <label><input type="checkbox" checked onchange="toggleCard('sec-hw', this.checked)" id="chk-sec-hw" /> Hardware Inventory</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-wol', this.checked)" id="chk-sec-wol" /> Wake-on-LAN</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-docker', this.checked)" id="chk-sec-docker" /> Docker</label>
-    <label><input type="checkbox" checked onchange="toggleCard('sec-drives', this.checked)" id="chk-sec-drives" /> Drive Rack</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-files', this.checked)" id="chk-sec-files" /> File Browser</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-pool', this.checked)" id="chk-sec-pool" /> Storage Pool</label>
-    <label><input type="checkbox" checked onchange="toggleCard('sec-tasks', this.checked)" id="chk-sec-tasks" /> Tasks</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-logs', this.checked)" id="chk-sec-logs" /> Logs</label>
   </div>
 
@@ -433,7 +522,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   </div>
 
   <div class="card" id="sec-nodes">
-    <h2>Connected Devices & Power Controls</h2>
+    <h2>Connected Devices, Drain & Power Controls</h2>
     <div class="row">
       <input id="peer-addr" type="text" placeholder="Peer IP:7421 (e.g. 192.168.1.41:7421)" style="width:260px" />
       <button onclick="linkPeer()">Link Peer</button>
@@ -443,12 +532,67 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <table>
       <thead>
         <tr>
-          <th>Node / Location</th><th>Role</th><th>Arch</th><th>Link / Ping</th>
-          <th>CPU</th><th>RAM Free</th><th>Storage Free</th><th>Power / Controls</th>
+          <th>Node / Location</th><th>Role / State</th><th>Arch</th><th>Link / Ping</th>
+          <th>CPU</th><th>RAM Free</th><th>Storage Free</th><th>Power / Lifecycle</th>
         </tr>
       </thead>
       <tbody id="nodes-body"></tbody>
     </table>
+  </div>
+
+  <div class="card" id="sec-jobs">
+    <h2>Weighted Cluster Scheduler & Job Queue</h2>
+    <div class="row">
+      <select id="task-kind">
+        <option value="cpu">Weighted Split CPU Job (Auto-Failover)</option>
+        <option value="shell">Linux Command</option>
+        <option value="gpu">GPU Compute</option>
+      </select>
+      <select id="task-target">
+        <option value="weighted">Weighted Split (Fast Nodes First, Skip Storage/Draining)</option>
+        <option value="auto">Single Least-Busy Node</option>
+        <option value="all">All Connected Nodes</option>
+      </select>
+      <input id="task-cmd" type="text" placeholder="Command (for Shell) or Range End (e.g. 50000000 for CPU)" style="flex:1;min-width:240px" />
+      <button onclick="submitTask()" class="btn-ok">Dispatch Job</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Job ID</th><th>Kind</th><th>Status</th><th>Nodes Used</th><th>Failovers</th><th>Time</th><th>Summary</th></tr>
+      </thead>
+      <tbody id="jobs-body">
+        <tr><td colspan="7" style="color:#64748b;">No jobs dispatched yet.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card" id="sec-drives">
+    <div class="row" style="justify-content:space-between;">
+      <h2 style="margin:0;">Cluster Drive Rack & Lifecycle (<span id="drive-count">0</span> drives)</h2>
+      <label style="font-size:0.82rem;color:#94a3b8;cursor:pointer;">
+        <input type="checkbox" id="filter-warn-drives" onchange="refresh()" /> Show Warnings / Aging Only
+      </label>
+    </div>
+    <div class="row" style="background:#0f172a;padding:10px;border-radius:8px;border:1px solid #334155;">
+      <select id="lc-target-node"></select>
+      <input id="lc-dev" type="text" placeholder="Device (e.g. /dev/sdb)" style="width:150px" />
+      <input id="lc-label" type="text" placeholder="Label (e.g. data2)" style="width:130px" />
+      <button class="btn-sm btn-danger" onclick="driveLifecycle('format')">Format ext4 & Mount</button>
+      <button class="btn-sm btn-warn" onclick="driveLifecycle('rebuild')">SnapRAID Rebuild</button>
+      <button class="btn-sm btn-ok" onclick="driveLifecycle('balance')">Balance Pool</button>
+    </div>
+    <div id="drive-rack" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;"></div>
+  </div>
+
+  <div class="card" id="sec-hw">
+    <div class="row" style="justify-content:space-between;">
+      <h2 style="margin:0;">Hardware Inventory (DMI, PCI, USB & Capture Cards)</h2>
+      <div class="row" style="margin:0;">
+        <input id="hw-search-url" type="text" placeholder="Local Search URL (e.g. http://192.168.1.10:8080/search?q=)" style="width:310px" onchange="saveSearchUrl()" />
+        <button class="btn-sm" onclick="scanHardware()">Scan Cluster Hardware</button>
+      </div>
+    </div>
+    <div id="hw-body" style="color:#64748b;font-size:0.85rem;">Click "Scan Cluster Hardware" to probe motherboards, PCI [vendor:device] IDs, USB devices, and /dev/video* capture cards across all nodes.</div>
   </div>
 
   <div class="card" id="sec-wol">
@@ -494,16 +638,6 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     </table>
   </div>
 
-  <div class="card" id="sec-drives">
-    <div class="row" style="justify-content:space-between;">
-      <h2 style="margin:0;">Cluster Drive Rack & Health (<span id="drive-count">0</span> drives)</h2>
-      <label style="font-size:0.82rem;color:#94a3b8;cursor:pointer;">
-        <input type="checkbox" id="filter-warn-drives" onchange="refresh()" /> Show Warnings / Aging Only
-      </label>
-    </div>
-    <div id="drive-rack" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;"></div>
-  </div>
-
   <div class="card" id="sec-files">
     <div class="row" style="justify-content:space-between;">
       <h2 style="margin:0;">Cluster File Browser (<span id="files-path" style="color:#38bdf8;font-family:monospace;">/</span>)</h2>
@@ -537,23 +671,6 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     <div id="disk-list" style="font-size:0.85rem;color:#94a3b8;"></div>
   </div>
 
-  <div class="card" id="sec-tasks">
-    <h2>Run Cluster Task</h2>
-    <div class="row">
-      <select id="task-kind">
-        <option value="shell">Linux Command</option>
-        <option value="cpu">CPU Compute</option>
-        <option value="gpu">GPU Compute</option>
-      </select>
-      <select id="task-target">
-        <option value="auto">Auto (Least Busy Node)</option>
-        <option value="all">All Connected Nodes</option>
-      </select>
-      <input id="task-cmd" type="text" placeholder="Command (e.g. df -h /mnt/cyangrid/cluster)" style="flex:1;min-width:220px" />
-      <button onclick="submitTask()">Run</button>
-    </div>
-  </div>
-
   <div class="card" id="sec-logs">
     <h2>Logs</h2>
     <pre id="logs"></pre>
@@ -566,7 +683,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     let localAddr = '';
     let currentBrowsePath = '';
 
-    const CARD_IDS = ['sec-nodes','sec-wol','sec-docker','sec-drives','sec-files','sec-pool','sec-tasks','sec-logs'];
+    const CARD_IDS = ['sec-nodes','sec-jobs','sec-drives','sec-hw','sec-wol','sec-docker','sec-files','sec-pool','sec-logs'];
 
     function initLayout() {
       for (const id of CARD_IDS) {
@@ -576,6 +693,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           document.getElementById('chk-' + id).checked = false;
         }
       }
+      const savedSearch = localStorage.getItem('cg_hw_search_url');
+      if (savedSearch) document.getElementById('hw-search-url').value = savedSearch;
+    }
+
+    function saveSearchUrl() {
+      localStorage.setItem('cg_hw_search_url', document.getElementById('hw-search-url').value.trim());
     }
 
     function toggleCard(id, visible) {
@@ -588,6 +711,49 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
       if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
       return (b / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function lookupLink(query) {
+      const base = document.getElementById('hw-search-url').value.trim() || 'https://devicehunt.com/search/type/pci/vendor/';
+      if (base.includes('devicehunt.com')) {
+        return `https://duckduckgo.com/?q=${encodeURIComponent(query + ' linux driver')}`;
+      }
+      return base + encodeURIComponent(query);
+    }
+
+    async function scanHardware() {
+      const box = document.getElementById('hw-body');
+      box.innerHTML = '<div style="color:#94a3b8;">Probing hardware across all connected nodes...</div>';
+      const r = await fetch('/api/hardware/inventory');
+      const nodes = await r.json();
+      if (!nodes.length) {
+        box.innerHTML = '<div style="color:#64748b;">No hardware reports returned.</div>';
+        return;
+      }
+      box.innerHTML = nodes.map(n => {
+        const dmi = n.hw?.dmi || {};
+        const pci = n.hw?.pci || [];
+        const usb = n.hw?.usb || [];
+        const cap = n.hw?.capture || [];
+        const pciRows = pci.map(p => {
+          const unk = p.unknown ? '<span class="badge badge-warn" style="margin-left:6px;">UNKNOWN</span>' : '';
+          const link = p.id ? `<a href="${lookupLink(p.id + ' ' + p.name)}" target="_blank" style="font-size:0.75rem;margin-left:6px;">Lookup</a>` : '';
+          return `<div><code style="color:#38bdf8;">${p.id || p.slot}</code> — <b>${p.class}:</b> ${p.name}${unk}${link}</div>`;
+        }).join('') || '<div style="color:#64748b;">None</div>';
+        const usbRows = usb.map(u => {
+          const unk = u.unknown ? '<span class="badge badge-warn" style="margin-left:6px;">UNKNOWN</span>' : '';
+          const link = `<a href="${lookupLink('USB ' + u.id + ' ' + u.name)}" target="_blank" style="font-size:0.75rem;margin-left:6px;">Lookup</a>`;
+          return `<div><code style="color:#34d399;">${u.id}</code> — ${u.name}${unk}${link}</div>`;
+        }).join('') || '<div style="color:#64748b;">None</div>';
+        const capRows = cap.map(c => `<div><code style="color:#f59e0b;">${c.device}</code> — ${c.name}</div>`).join('') || '<div style="color:#64748b;">No capture / video devices</div>';
+        return `
+          <div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;margin-top:10px;">
+            <div style="font-weight:700;color:#38bdf8;margin-bottom:6px;">${n.node_id} (${n.arch}) — ${dmi.board_vendor || ''} ${dmi.board_name || ''} <span style="color:#64748b;font-weight:400;">BIOS: ${dmi.bios_version || '—'}</span></div>
+            <details open style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">PCI / PCIe Devices (${pci.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${pciRows}</div></details>
+            <details style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">USB Devices (${usb.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${usbRows}</div></details>
+            <details><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">Video / Capture Nodes (${cap.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${capRows}</div></details>
+          </div>`;
+      }).join('');
     }
 
     async function browseFiles(relPath) {
@@ -631,14 +797,17 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     }
 
     async function refresh() {
-      const [statusRes, settingsRes, wolRes] = await Promise.all([
+      const [statusRes, settingsRes, wolRes, jobsRes] = await Promise.all([
         fetch('/api/status'),
         fetch('/api/settings'),
-        fetch('/api/wol/list')
+        fetch('/api/wol/list'),
+        fetch('/api/jobs')
       ]);
       const data = await statusRes.json();
       currentSettings = await settingsRes.json();
       const wolNodes = await wolRes.json();
+      const jobs = await jobsRes.json();
+      const draining = new Set(data.draining || []);
       localAddr = data.local.addr;
 
       const allDevices = [data.local, ...(data.peers || [])];
@@ -647,6 +816,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       document.getElementById('tot-ram').textContent = allDevices.reduce((a, d) => a + (d.ram_free_mb || 0), 0) + ' MB';
       const storageGb = Math.round(allDevices.reduce((a, d) => a + (d.storage_free_mb || 0), 0) / 1024);
       document.getElementById('tot-storage').textContent = storageGb + ' GB';
+
+      // Populate Lifecycle target node dropdown
+      const lcSel = document.getElementById('lc-target-node');
+      const prevLc = lcSel.value;
+      lcSel.innerHTML = allDevices.map(d => `<option value="${d.addr}">${d.node_id}</option>`).join('');
+      if ([...lcSel.options].some(o => o.value === prevLc)) lcSel.value = prevLc;
 
       // Populate Docker target node dropdown (exclude i386 / x86)
       const dockerSel = document.getElementById('docker-target-node');
@@ -657,6 +832,26 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         : '<option value="">No amd64/arm64 nodes</option>';
       if ([...dockerSel.options].some(o => o.value === prevDockerTarget)) {
         dockerSel.value = prevDockerTarget;
+      }
+
+      // Render Job Queue & History
+      const jobsBody = document.getElementById('jobs-body');
+      if (!jobs.length) {
+        jobsBody.innerHTML = '<tr><td colspan="7" style="color:#64748b;">No jobs dispatched yet.</td></tr>';
+      } else {
+        jobsBody.innerHTML = jobs.map(j => {
+          const badge = j.status === 'completed' ? 'badge-up' : j.status === 'failed' ? 'badge-down' : 'badge-warn';
+          return `
+            <tr>
+              <td style="font-family:monospace;">${j.job_id}</td>
+              <td>${j.kind}</td>
+              <td><span class="badge ${badge}">${j.status}</span></td>
+              <td style="font-size:0.8rem;">${(j.nodes_used || []).join(', ')}</td>
+              <td>${j.failovers > 0 ? `<span class="badge badge-warn">${j.failovers}</span>` : '0'}</td>
+              <td>${j.duration_ms} ms</td>
+              <td style="font-size:0.8rem;color:#94a3b8;">${j.summary}</td>
+            </tr>`;
+        }).join('');
       }
 
       // Render Wake-on-LAN table
@@ -676,7 +871,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           </tr>`).join('');
       }
 
-      // Render Visual Drive Rack with Remote Drive Actions
+      // Render Visual Drive Rack with Full Remote Lifecycle Actions
       const warnOnly = document.getElementById('filter-warn-drives').checked;
       const rack = document.getElementById('drive-rack');
       rack.innerHTML = '';
@@ -702,7 +897,10 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
             const temp = dr.temp_c != null ? `${dr.temp_c}°C` : '—';
             const hrs = dr.power_on_hours != null ? `${dr.power_on_hours.toLocaleString()}h` : '—';
             const agingTag = (dr.power_on_hours && dr.power_on_hours > 40000)
-              ? '<span style="background:#78350f;color:#fde68a;padding:1px 5px;border-radius:4px;font-size:0.7rem;margin-left:6px;">AGING</span>'
+              ? '<span class="badge badge-warn" style="margin-left:6px;">AGING</span>'
+              : '';
+            const evacBtn = dr.mount_path && dr.mount_path.startsWith('/mnt/')
+              ? `<button class="btn-sm btn-warn" onclick="evacuateDrive('${node.addr}','${dr.mount_path}')">Evacuate</button>`
               : '';
             box.innerHTML += `
               <div style="border-left:4px solid ${color};background:#1e293b;padding:8px 10px;border-radius:6px;margin-bottom:8px;font-size:0.82rem;">
@@ -710,13 +908,15 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
                   <b>${dr.device} (${dr.size_gb} GB)${agingTag}</b>
                   <span style="color:${color};font-weight:700;text-transform:uppercase;">${dr.role} • ${dr.health}</span>
                 </div>
-                <div style="color:#94a3b8;margin:3px 0;">${dr.model || 'Unknown'} • ${temp} • ${hrs}</div>
+                <div style="color:#94a3b8;margin:3px 0;">${dr.model || 'Unknown'} • ${temp} • ${hrs}${dr.mount_path ? ' • ' + dr.mount_path : ''}</div>
                 <div style="background:#0f172a;height:6px;border-radius:3px;overflow:hidden;margin-bottom:6px;">
                   <div style="background:${color};height:100%;width:${dr.used_pct || 0}%;"></div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button class="btn-sm btn-ghost" onclick="remoteDriveAction('${node.addr}','${dr.device}','smart-short')">SMART Short</button>
+                  <button class="btn-sm btn-ghost" onclick="remoteDriveAction('${node.addr}','${dr.device}','smart-long')">SMART Long</button>
                   <button class="btn-sm btn-ghost" onclick="remoteDriveAction('${node.addr}','${dr.device}','spindown')">Spin Down</button>
+                  ${evacBtn}
                 </div>
               </div>`;
           }
@@ -725,13 +925,16 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       }
       document.getElementById('drive-count').textContent = totalDrives;
 
-      // Render Connected Devices Table with Power & Settings Links
+      // Render Connected Devices Table with Drain, Power & Settings Links
       const tbody = document.getElementById('nodes-body');
       tbody.innerHTML = allDevices.map(d => {
         const isLocal = d.addr === localAddr;
+        const isDraining = draining.has(d.addr);
         const hostIp = (d.addr || '').split(':')[0];
         const settingsHref = isLocal ? '/settings' : `http://${hostIp}:7422/settings`;
         const locBadge = d.location ? `<span class="badge badge-loc">${d.location}</span>` : '';
+        const drainBadge = isDraining ? ' <span class="badge badge-warn">DRAINING</span>' : '';
+        const drainBtn = `<button class="btn-sm btn-ghost" onclick="toggleDrain('${d.addr}', ${!isDraining})">${isDraining ? 'Resume' : 'Drain'}</button>`;
         const forgetBtn = isLocal ? '' : `<button class="btn-sm btn-ghost" onclick="powerAction('${d.addr}', 'forget', '${d.node_id}')">Forget</button>`;
         return `
         <tr>
@@ -739,7 +942,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
             <b>${d.node_id}</b>${isLocal ? ' <span style="color:#38bdf8;font-size:0.75rem;">(local)</span>' : ''}${locBadge}
             <br><span style="color:#64748b;font-size:0.78rem;">${d.addr}</span>
           </td>
-          <td>${d.node_role || 'node'}</td>
+          <td>${d.node_role || 'node'}${drainBadge}</td>
           <td>${d.arch}</td>
           <td>${d.link_type || 'local'} (${d.rtt_ms ?? 0}ms)</td>
           <td>${d.cpu_cores}c (${Math.round(d.cpu_usage_pct || 0)}%)</td>
@@ -747,6 +950,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           <td>${Math.round((d.storage_free_mb || 0) / 1024)} GB</td>
           <td style="white-space:nowrap;">
             <a href="${settingsHref}" target="${isLocal ? '_self' : '_blank'}" style="margin-right:6px;font-size:0.8rem;">⚙</a>
+            ${drainBtn}
             <button class="btn-sm btn-warn" onclick="powerAction('${d.addr}', 'reboot', '${d.node_id}')">Reboot</button>
             <button class="btn-sm btn-danger" onclick="powerAction('${d.addr}', 'shutdown', '${d.node_id}')">Shutdown</button>
             ${forgetBtn}
@@ -757,6 +961,43 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       document.getElementById('disk-list').textContent =
         'Configured disks: ' + JSON.stringify(currentSettings.disks || []);
       document.getElementById('logs').textContent = (data.logs || []).join('\n');
+    }
+
+    async function toggleDrain(target_addr, drain) {
+      const r = await fetch('/api/peers/drain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, drain })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function driveLifecycle(action) {
+      const target_addr = document.getElementById('lc-target-node').value;
+      const arg1 = document.getElementById('lc-dev').value.trim() || null;
+      const arg2 = document.getElementById('lc-label').value.trim() || null;
+      if (action === 'format' && !arg1) return alert('Enter a device path like /dev/sdb to format.');
+      if (action === 'format' && !confirm(`ERASE ALL DATA on ${arg1} on ${target_addr} and format as ext4?`)) return;
+      if (action === 'rebuild' && !confirm(`Run SnapRAID rebuild (fix) on ${target_addr}?`)) return;
+      const r = await fetch('/api/disks/lifecycle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, action, arg1, arg2 })
+      });
+      alert(await r.text());
+      refresh();
+    }
+
+    async function evacuateDrive(target_addr, mount_path) {
+      if (!confirm(`Evacuate all files off ${mount_path} on ${target_addr} into the rest of the cluster pool?`)) return;
+      const r = await fetch('/api/disks/lifecycle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, action: 'evacuate', arg1: mount_path, arg2: null })
+      });
+      alert(await r.text());
+      refresh();
     }
 
     async function remoteDriveAction(target_addr, device, action) {
@@ -920,10 +1161,14 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     }
 
     async function submitTask() {
+      const kind = document.getElementById('task-kind').value;
+      const target = document.getElementById('task-target').value;
+      const rawVal = document.getElementById('task-cmd').value.trim();
       const payload = {
-        kind: document.getElementById('task-kind').value,
-        target: document.getElementById('task-target').value,
-        cmd: document.getElementById('task-cmd').value.trim() || null
+        kind,
+        target,
+        cmd: kind === 'shell' ? (rawVal || null) : null,
+        end: kind === 'cpu' && rawVal ? Number(rawVal) : null
       };
       const r = await fetch('/api/tasks', {
         method: 'POST',
@@ -957,11 +1202,16 @@ pub async fn start_web_server(
     };
     println!("[WEB] Dashboard listening on http://0.0.0.0:{port}");
 
+    let draining_nodes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let jobs: Arc<Mutex<Vec<JobRecord>>> = Arc::new(Mutex::new(load_jobs()));
+
     loop {
         if let Ok((mut stream, _)) = listener.accept().await {
             let local_ref = Arc::clone(&local);
             let peers_ref = Arc::clone(&peers);
             let logs_ref = Arc::clone(&logs);
+            let drain_ref = Arc::clone(&draining_nodes);
+            let jobs_ref = Arc::clone(&jobs);
 
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 32768];
@@ -978,7 +1228,6 @@ pub async fn start_web_server(
                 let path = raw_path.split('?').next().unwrap_or("/");
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
 
-                // Binary file download handler
                 if method == "GET" && path == "/api/files/download" {
                     let rel = query_param(raw_path, "path").unwrap_or_default();
                     match resolve_safe_cluster_path(&rel).and_then(|(_, p)| {
@@ -1026,12 +1275,116 @@ pub async fn start_web_server(
                         let peer_list: Vec<NodeManifest> =
                             peers_ref.lock().unwrap().values().cloned().collect();
                         let log_list = logs_ref.lock().unwrap().clone();
+                        let drain_list: Vec<String> =
+                            drain_ref.lock().unwrap().iter().cloned().collect();
                         let json = serde_json::json!({
                             "local": local_m,
                             "peers": peer_list,
+                            "draining": drain_list,
                             "logs": log_list
                         });
                         ("200 OK", "application/json", json.to_string())
+                    }
+                    ("GET", "/api/jobs") => {
+                        let list = jobs_ref.lock().unwrap().clone();
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()),
+                        )
+                    }
+                    ("POST", "/api/peers/drain") => {
+                        match serde_json::from_str::<DrainRequest>(body) {
+                            Ok(dr) => {
+                                let mut set = drain_ref.lock().unwrap();
+                                if dr.drain {
+                                    set.insert(dr.target_addr.clone());
+                                } else {
+                                    set.remove(&dr.target_addr);
+                                }
+                                let msg = if dr.drain {
+                                    format!("Node {} marked DRAINING (excluded from new jobs)", dr.target_addr)
+                                } else {
+                                    format!("Node {} RESUMED for cluster jobs", dr.target_addr)
+                                };
+                                push_log(&logs_ref, msg.clone());
+                                ("200 OK", "text/plain", msg)
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                        }
+                    }
+                    ("GET", "/api/hardware/inventory") => {
+                        let local_m = local_ref.lock().unwrap().clone();
+                        let peer_list: Vec<NodeManifest> =
+                            peers_ref.lock().unwrap().values().cloned().collect();
+                        let mut nodes = vec![local_m];
+                        nodes.extend(peer_list);
+
+                        let mut results = Vec::new();
+                        let cmd = "/usr/local/bin/cyangrid-hw-probe".to_string();
+                        for n in nodes {
+                            if let Ok(out) = run_shell_on_target(&n.addr, cmd.clone(), &local_ref).await {
+                                if let Ok(hw_val) = serde_json::from_str::<serde_json::Value>(out.trim()) {
+                                    results.push(serde_json::json!({
+                                        "node_id": n.node_id,
+                                        "addr": n.addr,
+                                        "arch": n.arch,
+                                        "hw": hw_val
+                                    }));
+                                }
+                            }
+                        }
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::Value::Array(results).to_string(),
+                        )
+                    }
+                    ("POST", "/api/disks/lifecycle") => {
+                        match serde_json::from_str::<DriveLifecycleRequest>(body) {
+                            Ok(req) => {
+                                let cmd_res: Result<String, String> = match req.action.as_str() {
+                                    "format" => {
+                                        let dev = req.arg1.unwrap_or_default();
+                                        let label = req.arg2.unwrap_or_else(|| "cyangrid_disk".to_string());
+                                        if !is_safe_device_path(&dev) || !is_safe_ident(&label) {
+                                            Err("Invalid device path or label".to_string())
+                                        } else {
+                                            Ok(format!("sudo /usr/local/bin/cyangrid-drive-lifecycle format {dev} {label}"))
+                                        }
+                                    }
+                                    "evacuate" => {
+                                        let mnt = req.arg1.unwrap_or_default();
+                                        if !is_safe_mount_path(&mnt) {
+                                            Err("Invalid mount path (must be under /mnt/)".to_string())
+                                        } else {
+                                            Ok(format!("sudo /usr/local/bin/cyangrid-drive-lifecycle evacuate {mnt}"))
+                                        }
+                                    }
+                                    "rebuild" => {
+                                        let disk = req.arg1.unwrap_or_default();
+                                        if !disk.is_empty() && !is_safe_ident(&disk) {
+                                            Err("Invalid SnapRAID disk name".to_string())
+                                        } else {
+                                            Ok(format!("sudo /usr/local/bin/cyangrid-drive-lifecycle rebuild {disk}"))
+                                        }
+                                    }
+                                    "balance" => Ok("sudo /usr/local/bin/cyangrid-drive-lifecycle balance".to_string()),
+                                    _ => Err("Unsupported lifecycle action".to_string()),
+                                };
+                                match cmd_res {
+                                    Ok(c) => match run_shell_on_target(&req.target_addr, c, &local_ref).await {
+                                        Ok(out) => {
+                                            push_log(&logs_ref, format!("Drive lifecycle '{}' on {}: {}", req.action, req.target_addr, out));
+                                            ("200 OK", "text/plain", out)
+                                        }
+                                        Err(e) => ("400 Bad Request", "text/plain", e),
+                                    },
+                                    Err(e) => ("400 Bad Request", "text/plain", e),
+                                }
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                        }
                     }
                     ("GET", "/api/settings") => {
                         let s = load_settings();
@@ -1166,6 +1519,7 @@ pub async fn start_web_server(
                         Ok(pr) => match pr.action.as_str() {
                             "forget" => {
                                 peers_ref.lock().unwrap().remove(&pr.target_addr);
+                                drain_ref.lock().unwrap().remove(&pr.target_addr);
                                 let msg = format!("Removed peer {} from cluster list", pr.target_addr);
                                 push_log(&logs_ref, msg.clone());
                                 ("200 OK", "text/plain", msg)
@@ -1394,69 +1748,218 @@ pub async fn start_web_server(
                     }
                     ("POST", "/api/tasks") => match serde_json::from_str::<TaskRequest>(body) {
                         Ok(tr) => {
-                            let kind = match tr.kind.as_str() {
-                                "cpu" => TaskKind::SumSquaresRange {
-                                    start: 0,
-                                    end: tr.end.unwrap_or(10_000_000),
-                                },
-                                "gpu" => TaskKind::GpuScaleAdd {
-                                    count: 65536,
-                                    scale: 3,
-                                    bias: 7,
-                                    gpu_index: None,
-                                },
-                                _ => TaskKind::ShellCommand {
-                                    cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
-                                    work_dir: tr.work_dir,
-                                },
-                            };
-                            let task = ComputeTask {
-                                task_id: format!("task-{}", &Uuid::new_v4().to_string()[..8]),
-                                kind,
-                                token: None,
-                            };
+                            let started = Instant::now();
+                            let job_id = format!("job-{}", &Uuid::new_v4().to_string()[..8]);
                             let local_m = local_ref.lock().unwrap().clone();
                             let peer_list: Vec<NodeManifest> =
                                 peers_ref.lock().unwrap().values().cloned().collect();
+                            let drained = drain_ref.lock().unwrap().clone();
 
-                            let target_node = pick_least_busy_node(&local_m, &peer_list);
-                            let res = if tr.target == "all" {
-                                let mut out = Vec::new();
-                                let lr = execute_task_local(task.clone(), &local_ref);
-                                out.push(format!(
-                                    "{}: {}",
-                                    lr.node_id,
-                                    lr.output.unwrap_or_else(|| lr.value.to_string())
-                                ));
-                                for p in peer_list {
-                                    if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
-                                        out.push(format!(
-                                            "{}: {}",
-                                            pr.node_id,
-                                            pr.output.unwrap_or_else(|| pr.value.to_string())
-                                        ));
+                            upsert_job(
+                                &jobs_ref,
+                                JobRecord {
+                                    job_id: job_id.clone(),
+                                    kind: tr.kind.clone(),
+                                    status: "running".to_string(),
+                                    nodes_used: vec![],
+                                    failovers: 0,
+                                    duration_ms: 0,
+                                    summary: "Dispatching...".to_string(),
+                                },
+                            );
+
+                            // Weighted Heterogeneous CPU Distribution with Automatic Failover
+                            if tr.kind == "cpu" && (tr.target == "weighted" || tr.target == "all") {
+                                let total_end = tr.end.unwrap_or(10_000_000).max(1);
+                                let mut eligible: Vec<NodeManifest> = std::iter::once(local_m.clone())
+                                    .chain(peer_list.into_iter())
+                                    .filter(|n| n.node_role != "storage" && !drained.contains(&n.addr))
+                                    .collect();
+                                if eligible.is_empty() {
+                                    eligible.push(local_m.clone());
+                                }
+
+                                let weights: Vec<f64> = eligible.iter().map(compute_node_weight).collect();
+                                let weight_sum: f64 = weights.iter().sum::<f64>().max(1.0);
+
+                                // Slice 0..total_end proportionally by node weight
+                                let mut cursor = 0u64;
+                                let mut slices: Vec<(NodeManifest, u64, u64)> = Vec::new();
+                                for (idx, node) in eligible.iter().enumerate() {
+                                    let end = if idx + 1 == eligible.len() {
+                                        total_end
+                                    } else {
+                                        let span = ((total_end as f64) * (weights[idx] / weight_sum)).round() as u64;
+                                        (cursor + span.max(1)).min(total_end)
+                                    };
+                                    if cursor < end {
+                                        slices.push((node.clone(), cursor, end));
+                                        cursor = end;
                                     }
                                 }
-                                out.join("\n")
-                            } else if target_node.addr == local_m.addr {
-                                let lr = execute_task_local(task, &local_ref);
-                                format!(
-                                    "{}: {}",
-                                    lr.node_id,
-                                    lr.output.unwrap_or_else(|| lr.value.to_string())
-                                )
-                            } else {
-                                match send_task_to_peer(&target_node.addr, &task).await {
-                                    Ok(pr) => format!(
-                                        "{}: {}",
-                                        pr.node_id,
-                                        pr.output.unwrap_or_else(|| pr.value.to_string())
-                                    ),
-                                    Err(e) => e,
+
+                                let mut handles = Vec::new();
+                                for (idx, (node, start, end)) in slices.into_iter().enumerate() {
+                                    let is_local = node.addr == local_m.addr;
+                                    let local_clone = Arc::clone(&local_ref);
+                                    let jid = job_id.clone();
+                                    handles.push(tokio::spawn(async move {
+                                        let chunk_task = ComputeTask {
+                                            task_id: format!("{jid}-c{idx}"),
+                                            kind: TaskKind::SumSquaresRange { start, end },
+                                            token: None,
+                                        };
+                                        let res = if is_local {
+                                            Ok(execute_task_local(chunk_task.clone(), &local_clone).value)
+                                        } else {
+                                            send_task_to_peer(&node.addr, &chunk_task).await.map(|r| r.value)
+                                        };
+                                        (node, start, end, res)
+                                    }));
                                 }
-                            };
-                            push_log(&logs_ref, res.clone());
-                            ("200 OK", "text/plain", res)
+
+                                let mut total_val: u128 = 0;
+                                let mut failovers: u32 = 0;
+                                let mut nodes_used: Vec<String> = Vec::new();
+                                let mut failed_slices: Vec<(u64, u64)> = Vec::new();
+
+                                for h in handles {
+                                    if let Ok((node, start, end, res)) = h.await {
+                                        match res {
+                                            Ok(v) => {
+                                                total_val += v;
+                                                if !nodes_used.contains(&node.node_id) {
+                                                    nodes_used.push(node.node_id);
+                                                }
+                                            }
+                                            Err(_) => {
+                                                failed_slices.push((start, end));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Automatic failover: re-run any failed chunk locally so the job still succeeds
+                                for (idx, (start, end)) in failed_slices.into_iter().enumerate() {
+                                    failovers += 1;
+                                    let retry_task = ComputeTask {
+                                        task_id: format!("{job_id}-fo{idx}"),
+                                        kind: TaskKind::SumSquaresRange { start, end },
+                                        token: None,
+                                    };
+                                    let lr = execute_task_local(retry_task, &local_ref);
+                                    total_val += lr.value;
+                                    if !nodes_used.contains(&lr.node_id) {
+                                        nodes_used.push(lr.node_id);
+                                    }
+                                }
+
+                                let dur = started.elapsed().as_millis() as u64;
+                                let summary = format!(
+                                    "Weighted CPU (0..{total_end}) across {} node(s) -> sum={total_val} ({dur}ms, failovers={failovers})",
+                                    nodes_used.len()
+                                );
+                                upsert_job(
+                                    &jobs_ref,
+                                    JobRecord {
+                                        job_id,
+                                        kind: "cpu-weighted".to_string(),
+                                        status: "completed".to_string(),
+                                        nodes_used,
+                                        failovers,
+                                        duration_ms: dur,
+                                        summary: summary.clone(),
+                                    },
+                                );
+                                push_log(&logs_ref, summary.clone());
+                                ("200 OK", "text/plain", summary)
+                            } else {
+                                let kind = match tr.kind.as_str() {
+                                    "cpu" => TaskKind::SumSquaresRange {
+                                        start: 0,
+                                        end: tr.end.unwrap_or(10_000_000),
+                                    },
+                                    "gpu" => TaskKind::GpuScaleAdd {
+                                        count: 65536,
+                                        scale: 3,
+                                        bias: 7,
+                                        gpu_index: None,
+                                    },
+                                    _ => TaskKind::ShellCommand {
+                                        cmd: tr.cmd.unwrap_or_else(|| "uname -a".to_string()),
+                                        work_dir: tr.work_dir,
+                                    },
+                                };
+                                let task = ComputeTask {
+                                    task_id: job_id.clone(),
+                                    kind,
+                                    token: None,
+                                };
+
+                                let active_peers: Vec<NodeManifest> = peer_list
+                                    .into_iter()
+                                    .filter(|p| !drained.contains(&p.addr) && (tr.kind == "shell" || p.node_role != "storage"))
+                                    .collect();
+
+                                let target_node = pick_least_busy_node(&local_m, &active_peers);
+                                let mut used = Vec::new();
+                                let res = if tr.target == "all" {
+                                    let mut out = Vec::new();
+                                    let lr = execute_task_local(task.clone(), &local_ref);
+                                    used.push(lr.node_id.clone());
+                                    out.push(format!(
+                                        "{}: {}",
+                                        lr.node_id,
+                                        lr.output.unwrap_or_else(|| lr.value.to_string())
+                                    ));
+                                    for p in active_peers {
+                                        if let Ok(pr) = send_task_to_peer(&p.addr, &task).await {
+                                            used.push(pr.node_id.clone());
+                                            out.push(format!(
+                                                "{}: {}",
+                                                pr.node_id,
+                                                pr.output.unwrap_or_else(|| pr.value.to_string())
+                                            ));
+                                        }
+                                    }
+                                    out.join("\n")
+                                } else if target_node.addr == local_m.addr {
+                                    let lr = execute_task_local(task, &local_ref);
+                                    used.push(lr.node_id.clone());
+                                    format!(
+                                        "{}: {}",
+                                        lr.node_id,
+                                        lr.output.unwrap_or_else(|| lr.value.to_string())
+                                    )
+                                } else {
+                                    match send_task_to_peer(&target_node.addr, &task).await {
+                                        Ok(pr) => {
+                                            used.push(pr.node_id.clone());
+                                            format!(
+                                                "{}: {}",
+                                                pr.node_id,
+                                                pr.output.unwrap_or_else(|| pr.value.to_string())
+                                            )
+                                        }
+                                        Err(e) => e,
+                                    }
+                                };
+                                let dur = started.elapsed().as_millis() as u64;
+                                upsert_job(
+                                    &jobs_ref,
+                                    JobRecord {
+                                        job_id,
+                                        kind: tr.kind,
+                                        status: "completed".to_string(),
+                                        nodes_used: used,
+                                        failovers: 0,
+                                        duration_ms: dur,
+                                        summary: res.chars().take(180).collect(),
+                                    },
+                                );
+                                push_log(&logs_ref, res.clone());
+                                ("200 OK", "text/plain", res)
+                            }
                         }
                         Err(e) => ("400 Bad Request", "text/plain", format!("Invalid task JSON: {e}")),
                     },
