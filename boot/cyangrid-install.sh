@@ -28,14 +28,18 @@ if command -v apt-get >/dev/null 2>&1; then
     samba \
     nfs-kernel-server \
     nfs-common \
+    ethtool \
+    pciutils \
+    usbutils \
     zram-tools \
     systemd-timesyncd \
     iproute2 \
     iputils-ping \
     whiptail \
     python3
+  sudo apt-get install -y --no-install-recommends mergerfs-tools 2>/dev/null || true
 else
-  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, hdparm, rsync, samba, zram-tools, and NFS are installed."
+  echo "[WARN] apt-get not found. Ensure Rust, fuse3, mergerfs, snapraid, smartmontools, hdparm, rsync, samba, ethtool, pciutils, usbutils, zram-tools, and NFS are installed."
 fi
 
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
@@ -78,6 +82,10 @@ for pair in \
   "boot/cyangrid-smb-setup.sh:/usr/local/bin/cyangrid-smb-setup:0755" \
   "boot/cyangrid-cache-mover.sh:/usr/local/bin/cyangrid-cache-mover:0755" \
   "boot/cyangrid-time-sync.sh:/usr/local/bin/cyangrid-time-sync:0755" \
+  "boot/cyangrid-docker-deploy.sh:/usr/local/bin/cyangrid-docker-deploy:0755" \
+  "boot/cyangrid-wol-enable.sh:/usr/local/bin/cyangrid-wol-enable:0755" \
+  "boot/cyangrid-drive-lifecycle.sh:/usr/local/bin/cyangrid-drive-lifecycle:0755" \
+  "boot/cyangrid-hw-probe.sh:/usr/local/bin/cyangrid-hw-probe:0755" \
   "boot/cyangrid.service:/etc/systemd/system/cyangrid.service:0644" \
   "boot/cyangrid-hotkey.service:/etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:/etc/systemd/system/cyangrid-storage.service:0644" \
@@ -87,10 +95,10 @@ for pair in \
   "boot/cyangrid-cache-mover.service:/etc/systemd/system/cyangrid-cache-mover.service:0644" \
   "boot/cyangrid-cache-mover.timer:/etc/systemd/system/cyangrid-cache-mover.timer:0644" \
   "boot/cyangrid-time-sync.service:/etc/systemd/system/cyangrid-time-sync.service:0644" \
+  "boot/cyangrid-wol-enable.service:/etc/systemd/system/cyangrid-wol-enable.service:0644" \
   "boot/cyangrid-update.service:/etc/systemd/system/cyangrid-update.service:0644" \
   "boot/cyangrid-update.timer:/etc/systemd/system/cyangrid-update.timer:0644" \
-  "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644" \
-  "boot/cyangrid-docker-deploy.sh:/usr/local/bin/cyangrid-docker-deploy:0755" \
+  "boot/10-cyangrid-eth.network:/etc/systemd/network/10-cyangrid-eth.network:0644"
 do
   SRC="${pair%%:*}"
   REST="${pair#*:}"
@@ -158,6 +166,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   sudo systemctl enable --now zramswap || true
   sudo systemctl enable --now systemd-timesyncd || true
   sudo systemctl enable --now cyangrid-time-sync.service || true
+  sudo systemctl enable --now cyangrid-wol-enable.service || true
   sudo systemctl enable --now nfs-server || true
   sudo systemctl enable --now cyangrid-automount.service || true
   sudo systemctl enable --now cyangrid.service || true
