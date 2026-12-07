@@ -63,10 +63,22 @@ for dev in sorted(glob.glob("/dev/video*") + glob.glob("/dev/dvb/adapter*")):
         "name": sys_name or name,
     })
 
+optical = []
+for dev in sorted(glob.glob("/dev/sr*")):
+    name = os.path.basename(dev)
+    vendor = read_file(f"/sys/block/{name}/device/vendor")
+    model = read_file(f"/sys/block/{name}/device/model")
+    label = f"{vendor} {model}".strip() or "Optical Disc Drive"
+    optical.append({
+        "device": dev,
+        "name": label,
+    })
+
 print(json.dumps({
     "dmi": dmi,
     "pci": pci,
     "usb": usb,
     "capture": capture,
+    "optical": optical,
 }))
 PY
