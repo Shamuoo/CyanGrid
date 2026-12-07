@@ -1,19 +1,38 @@
-name: Rust Check
+name: Rust CI
 
 on:
   push:
-    branches: [ "**" ]
+    branches:
+      - main
   pull_request:
-    branches: [ "**" ]
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  check-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install system deps for wgpu/Vulkan
-        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev libudev-dev pkg-config
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-      - name: Cargo check
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libvulkan-dev \
+            libudev-dev
+
+      - name: Run cargo check
         run: cargo check --all-targets
+
+      - name: Run cargo test
+        run: cargo test --verbose
