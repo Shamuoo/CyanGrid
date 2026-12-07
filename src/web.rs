@@ -49,7 +49,20 @@ struct DockerActionRequest {
 #[derive(Deserialize)]
 struct DockerDeployRequest {
     target_addr: String,
-    template: String, // "jellyfin", "homeassistant", "ollama", "syncthing"
+    template: String,
+}
+
+#[derive(Deserialize)]
+struct PluginInstallRequest {
+    target_addr: String,
+    plugin_id: Option<String>,
+    custom_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PluginUninstallRequest {
+    target_addr: String,
+    plugin_id: String,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +115,15 @@ fn is_safe_ident(s: &str) -> bool {
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn is_safe_url(u: &str) -> bool {
+    (u.starts_with("https://") || u.starts_with("http://"))
+        && u.len() <= 512
+        && !u.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, ';' | '&' | '|' | '`' | '$' | '\'' | '"' | '<' | '>' | '\\')
+        })
 }
 
 fn is_safe_device_path(dev: &str) -> bool {
@@ -316,11 +338,89 @@ fn compute_node_weight(n: &NodeManifest) -> f64 {
     let arch_w: f64 = match n.arch.as_str() {
         "x86_64" | "amd64" => 10.0,
         "aarch64" | "arm64" => 7.0,
-        _ => 2.0, // i386 / x86 / armv7 vintage boxes
+        _ => 2.0,
     };
     let role_w: f64 = if n.node_role == "terminal" { 0.7 } else { 1.0 };
     let idle_f: f64 = ((100.0 - (n.cpu_usage_pct as f64).clamp(0.0, 95.0)).max(10.0)) / 100.0;
     ((n.cpu_cores.max(1) as f64) * arch_w * role_w * idle_f).max(1.0)
+}
+
+fn plugin_catalog_json() -> String {
+    serde_json::json!([
+        {
+            "id": "arm-ripper",
+            "name": "Automatic Ripping Machine (ARM)",
+            "category": "Media & Disc",
+            "arch": "amd64 / arm64",
+            "port": 8080,
+            "capability": "optical_ripper",
+            "description": "Auto-passes /dev/sr* & /dev/sg* optical drives into ARM and saves ripped Blu-ray/DVD/CD media straight to /mnt/cyangrid/cluster/media/ripped."
+        },
+        {
+            "id": "jellyfin",
+            "name": "Jellyfin Media Server",
+            "category": "Media & Disc",
+            "arch": "amd64 / arm64",
+            "port": 8096,
+            "capability": "media_server",
+            "description": "Streams your unified /mnt/cyangrid/cluster/media library with automatic /dev/dri GPU hardware transcoding when available."
+        },
+        {
+            "id": "v4l2-nvr",
+            "name": "Capture & RF NVR Bridge (V4L2/FFmpeg)",
+            "category": "Hardware & Capture",
+            "arch": "All (incl. i386)",
+            "port": 0,
+            "capability": "rf_nvr",
+            "description": "Native Linux V4L2 + FFmpeg toolkit for old PCI/USB capture cards and RF NVR tuners (/dev/video*). Runs cleanly on 32-bit nodes."
+        },
+        {
+            "id": "usbip-host",
+            "name": "USB/IP Hardware Sharer",
+            "category": "Hardware & Capture",
+            "arch": "All (incl. i386)",
+            "port": 3240,
+            "capability": "usbip_host",
+            "description": "Shares USB peripherals (Coral TPUs, SDRs, serial adapters, optical/capture dongles) from this node to other CyanGrid nodes over LAN."
+        },
+        {
+            "id": "searxng",
+            "name": "SearXNG Local Search Engine",
+            "category": "AI & Search",
+            "arch": "amd64 / arm64",
+            "port": 8085,
+            "capability": "local_search",
+            "description": "Self-hosted search engine on :8085 that plugs directly into CyanGrid's Hardware Inventory for resolving unknown PCI/USB component IDs."
+        },
+        {
+            "id": "ollama",
+            "name": "Ollama Local AI",
+            "category": "AI & Search",
+            "arch": "amd64 / arm64",
+            "port": 11434,
+            "capability": "local_ai",
+            "description": "Runs local LLMs on this node while storing shared GGUF model weights in /mnt/cyangrid/cluster/models."
+        },
+        {
+            "id": "homeassistant",
+            "name": "Home Assistant",
+            "category": "Smart Home & Sync",
+            "arch": "amd64 / arm64",
+            "port": 8123,
+            "capability": "smart_home",
+            "description": "Full local smart-home automation hub with host networking and local SSD config storage."
+        },
+        {
+            "id": "syncthing",
+            "name": "Syncthing File Sync",
+            "category": "Smart Home & Sync",
+            "arch": "amd64 / arm64",
+            "port": 8384,
+            "capability": "file_sync",
+            "description": "Continuous encrypted folder sync between phones, laptops, and /mnt/cyangrid/cluster/sync."
+        }
+    ])
+    .to_string()
 }
 
 async fn run_shell_on_target(
@@ -455,6 +555,8 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     .layout-bar { display: flex; flex-wrap: wrap; gap: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; margin-bottom: 16px; font-size: 0.82rem; color: #94a3b8; align-items: center; }
     .layout-bar label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .store-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; margin-top: 12px; margin-bottom: 16px; }
+    .store-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 18px; }
     .big { font-size: 1.5rem; font-weight: 700; color: #38bdf8; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
@@ -493,6 +595,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
   <div class="layout-bar">
     <strong style="color:#e2e8f0;">Widgets:</strong>
     <label><input type="checkbox" checked onchange="toggleCard('sec-nodes', this.checked)" id="chk-sec-nodes" /> Devices</label>
+    <label><input type="checkbox" checked onchange="toggleCard('sec-plugins', this.checked)" id="chk-sec-plugins" /> Plugin App Store</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-jobs', this.checked)" id="chk-sec-jobs" /> Jobs & Scheduler</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-drives', this.checked)" id="chk-sec-drives" /> Drive Lifecycle</label>
     <label><input type="checkbox" checked onchange="toggleCard('sec-hw', this.checked)" id="chk-sec-hw" /> Hardware Inventory</label>
@@ -526,6 +629,42 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         </tr>
       </thead>
       <tbody id="nodes-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="sec-plugins">
+    <div class="row" style="justify-content:space-between;">
+      <h2 style="margin:0;">CyanGrid Plugin App Store (Per-Node Install)</h2>
+      <div class="row" style="margin:0;">
+        <label style="font-size:0.82rem;color:#94a3b8;">Target Node:</label>
+        <select id="plugin-target-node"></select>
+        <select id="plugin-cat-filter" onchange="renderCatalog()">
+          <option value="ALL">All Categories</option>
+          <option value="Media & Disc">Media & Disc</option>
+          <option value="Hardware & Capture">Hardware & Capture</option>
+          <option value="AI & Search">AI & Search</option>
+          <option value="Smart Home & Sync">Smart Home & Sync</option>
+        </select>
+        <button class="btn-sm" onclick="refreshInstalledPlugins()">Refresh Installed</button>
+      </div>
+    </div>
+
+    <div id="plugin-store-grid" class="store-grid"></div>
+
+    <div class="row" style="background:#0f172a;padding:10px;border-radius:8px;border:1px solid #334155;">
+      <strong style="font-size:0.82rem;color:#38bdf8;">Custom Bundle (.tar.gz with plugin.json):</strong>
+      <input id="custom-plugin-url" type="text" placeholder="https://.../my-rf-nvr-plugin.tar.gz" style="flex:1;min-width:240px" />
+      <button class="btn-sm btn-ok" onclick="installCustomPlugin()">Install Bundle to Target Node</button>
+    </div>
+
+    <h3 style="font-size:0.92rem;color:#94a3b8;margin:14px 0 8px;">Installed Plugins Across Cluster</h3>
+    <table>
+      <thead>
+        <tr><th>Node</th><th>Plugin</th><th>Category</th><th>Capability</th><th>Web UI</th><th>Action</th></tr>
+      </thead>
+      <tbody id="installed-plugins-body">
+        <tr><td colspan="6" style="color:#64748b;">Click "Refresh Installed" to query plugins across nodes.</td></tr>
+      </tbody>
     </table>
   </div>
 
@@ -575,13 +714,13 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
   <div class="card" id="sec-hw">
     <div class="row" style="justify-content:space-between;">
-      <h2 style="margin:0;">Hardware Inventory (DMI, PCI, USB & Capture Cards)</h2>
+      <h2 style="margin:0;">Hardware Inventory (DMI, PCI, USB, Optical & Capture)</h2>
       <div class="row" style="margin:0;">
-        <input id="hw-search-url" type="text" placeholder="Local Search URL (e.g. http://192.168.1.10:8080/search?q=)" style="width:310px" onchange="saveSearchUrl()" />
+        <input id="hw-search-url" type="text" placeholder="Local Search URL (e.g. http://192.168.1.10:8085/search?q=)" style="width:310px" onchange="saveSearchUrl()" />
         <button class="btn-sm" onclick="scanHardware()">Scan Cluster Hardware</button>
       </div>
     </div>
-    <div id="hw-body" style="color:#64748b;font-size:0.85rem;">Click "Scan Cluster Hardware" to probe motherboards, PCI [vendor:device] IDs, USB devices, and /dev/video* capture cards across all nodes.</div>
+    <div id="hw-body" style="color:#64748b;font-size:0.85rem;">Click "Scan Cluster Hardware" to probe motherboards, PCI [vendor:device] IDs, USB devices, optical disc drives (/dev/sr*), and /dev/video* capture cards.</div>
   </div>
 
   <div class="card" id="sec-wol">
@@ -671,8 +810,9 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     let currentSettings = null;
     let localAddr = '';
     let currentBrowsePath = '';
+    let pluginCatalog = [];
 
-    const CARD_IDS = ['sec-nodes','sec-jobs','sec-drives','sec-hw','sec-wol','sec-docker','sec-files','sec-pool','sec-logs'];
+    const CARD_IDS = ['sec-nodes','sec-plugins','sec-jobs','sec-drives','sec-hw','sec-wol','sec-docker','sec-files','sec-pool','sec-logs'];
 
     function initLayout() {
       for (const id of CARD_IDS) {
@@ -702,9 +842,101 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       return (b / 1073741824).toFixed(2) + ' GB';
     }
 
+    async function loadCatalog() {
+      const r = await fetch('/api/plugins/catalog');
+      pluginCatalog = await r.json();
+      renderCatalog();
+    }
+
+    function renderCatalog() {
+      const cat = document.getElementById('plugin-cat-filter').value;
+      const grid = document.getElementById('plugin-store-grid');
+      const items = cat === 'ALL' ? pluginCatalog : pluginCatalog.filter(p => p.category === cat);
+      grid.innerHTML = items.map(p => `
+        <div class="store-item">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+              <b style="color:#38bdf8;">${p.name}</b>
+              <span class="badge badge-loc">${p.arch}</span>
+            </div>
+            <div style="font-size:0.75rem;color:#94a3b8;margin:4px 0;">${p.category}${p.port ? ' • Port :' + p.port : ''}</div>
+            <div style="font-size:0.8rem;color:#cbd5e1;line-height:1.4;">${p.description}</div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
+            <code style="font-size:0.72rem;color:#64748b;">cap:${p.capability}</code>
+            <button class="btn-sm btn-ok" onclick="installStorePlugin('${p.id}', '${p.name.replace(/'/g, "\\'")}')">Install to Node</button>
+          </div>
+        </div>`).join('');
+    }
+
+    async function installStorePlugin(plugin_id, name) {
+      const target_addr = document.getElementById('plugin-target-node').value;
+      if (!target_addr) return alert('Select a target node first.');
+      if (!confirm(`Install "${name}" onto ${target_addr}?`)) return;
+      const r = await fetch('/api/plugins/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, plugin_id, custom_url: null })
+      });
+      alert(await r.text());
+      refreshInstalledPlugins();
+      refresh();
+    }
+
+    async function installCustomPlugin() {
+      const target_addr = document.getElementById('plugin-target-node').value;
+      const custom_url = document.getElementById('custom-plugin-url').value.trim();
+      if (!target_addr || !custom_url) return alert('Select a target node and enter a .tar.gz bundle URL.');
+      if (!confirm(`Download and install custom plugin bundle onto ${target_addr}?`)) return;
+      const r = await fetch('/api/plugins/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, plugin_id: null, custom_url })
+      });
+      alert(await r.text());
+      refreshInstalledPlugins();
+      refresh();
+    }
+
+    async function refreshInstalledPlugins() {
+      const tbody = document.getElementById('installed-plugins-body');
+      tbody.innerHTML = '<tr><td colspan="6" style="color:#94a3b8;">Querying installed plugins across cluster...</td></tr>';
+      const r = await fetch('/api/plugins/installed');
+      const items = await r.json();
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:#64748b;">No plugins installed yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map(p => {
+        const hostIp = (p.addr || '').split(':')[0];
+        const webLink = p.port ? `<a href="http://${hostIp}:${p.port}" target="_blank">Open :${p.port}</a>` : '—';
+        return `
+          <tr>
+            <td><b>${p.node_id}</b></td>
+            <td><b>${p.name}</b> <span style="color:#64748b;font-size:0.76rem;">(${p.id})</span></td>
+            <td style="color:#94a3b8;">${p.category || 'Plugin'}</td>
+            <td><span class="badge badge-up">${p.capability || 'custom'}</span></td>
+            <td>${webLink}</td>
+            <td><button class="btn-sm btn-danger" onclick="uninstallPlugin('${p.addr}','${p.id}')">Uninstall</button></td>
+          </tr>`;
+      }).join('');
+    }
+
+    async function uninstallPlugin(target_addr, plugin_id) {
+      if (!confirm(`Uninstall plugin "${plugin_id}" from ${target_addr}?`)) return;
+      const r = await fetch('/api/plugins/uninstall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_addr, plugin_id })
+      });
+      alert(await r.text());
+      refreshInstalledPlugins();
+      refresh();
+    }
+
     function lookupLink(query) {
-      const base = document.getElementById('hw-search-url').value.trim() || 'https://devicehunt.com/search/type/pci/vendor/';
-      if (base.includes('devicehunt.com')) {
+      const base = document.getElementById('hw-search-url').value.trim();
+      if (!base) {
         return `https://duckduckgo.com/?q=${encodeURIComponent(query + ' linux driver')}`;
       }
       return base + encodeURIComponent(query);
@@ -724,6 +956,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         const pci = n.hw?.pci || [];
         const usb = n.hw?.usb || [];
         const cap = n.hw?.capture || [];
+        const opt = n.hw?.optical || [];
         const pciRows = pci.map(p => {
           const unk = p.unknown ? '<span class="badge badge-warn" style="margin-left:6px;">UNKNOWN</span>' : '';
           const link = p.id ? `<a href="${lookupLink(p.id + ' ' + p.name)}" target="_blank" style="font-size:0.75rem;margin-left:6px;">Lookup</a>` : '';
@@ -734,13 +967,15 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           const link = `<a href="${lookupLink('USB ' + u.id + ' ' + u.name)}" target="_blank" style="font-size:0.75rem;margin-left:6px;">Lookup</a>`;
           return `<div><code style="color:#34d399;">${u.id}</code> — ${u.name}${unk}${link}</div>`;
         }).join('') || '<div style="color:#64748b;">None</div>';
+        const optRows = opt.map(o => `<div><code style="color:#a855f7;">${o.device}</code> — ${o.name} <span class="badge badge-up" style="margin-left:6px;">ARM READY</span></div>`).join('') || '<div style="color:#64748b;">No optical drives detected</div>';
         const capRows = cap.map(c => `<div><code style="color:#f59e0b;">${c.device}</code> — ${c.name}</div>`).join('') || '<div style="color:#64748b;">No capture / video devices</div>';
         return `
           <div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;margin-top:10px;">
             <div style="font-weight:700;color:#38bdf8;margin-bottom:6px;">${n.node_id} (${n.arch}) — ${dmi.board_vendor || ''} ${dmi.board_name || ''} <span style="color:#64748b;font-weight:400;">BIOS: ${dmi.bios_version || '—'}</span></div>
-            <details open style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">PCI / PCIe Devices (${pci.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${pciRows}</div></details>
-            <details style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">USB Devices (${usb.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${usbRows}</div></details>
-            <details><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">Video / Capture Nodes (${cap.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${capRows}</div></details>
+            <details open style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">Optical Disc Drives (${opt.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${optRows}</div></details>
+            <details style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">Video / Capture Nodes (${cap.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${capRows}</div></details>
+            <details style="margin-bottom:6px;"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">PCI / PCIe Devices (${pci.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${pciRows}</div></details>
+            <details><summary style="cursor:pointer;color:#e2e8f0;font-weight:600;">USB Devices (${usb.length})</summary><div style="padding:6px 0 0 12px;font-size:0.8rem;line-height:1.5;">${usbRows}</div></details>
           </div>`;
       }).join('');
     }
@@ -806,11 +1041,13 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       const storageGb = Math.round(allDevices.reduce((a, d) => a + (d.storage_free_mb || 0), 0) / 1024);
       document.getElementById('tot-storage').textContent = storageGb + ' GB';
 
-      // Populate Lifecycle target node dropdown
-      const lcSel = document.getElementById('lc-target-node');
-      const prevLc = lcSel.value;
-      lcSel.innerHTML = allDevices.map(d => `<option value="${d.addr}">${d.node_id}</option>`).join('');
-      if ([...lcSel.options].some(o => o.value === prevLc)) lcSel.value = prevLc;
+      // Populate Plugin & Lifecycle target node dropdowns
+      for (const selId of ['plugin-target-node', 'lc-target-node']) {
+        const sel = document.getElementById(selId);
+        const prev = sel.value;
+        sel.innerHTML = allDevices.map(d => `<option value="${d.addr}">${d.node_id} (${d.arch})</option>`).join('');
+        if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+      }
 
       // Populate Docker target node dropdown (exclude i386 / x86)
       const dockerSel = document.getElementById('docker-target-node');
@@ -860,7 +1097,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
           </tr>`).join('');
       }
 
-      // Render Visual Drive Rack with Full Remote Lifecycle Actions
+      // Render Visual Drive Rack
       const warnOnly = document.getElementById('filter-warn-drives').checked;
       const rack = document.getElementById('drive-rack');
       rack.innerHTML = '';
@@ -914,7 +1151,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       }
       document.getElementById('drive-count').textContent = totalDrives;
 
-      // Render Connected Devices Table with Drain, Power & Settings Links
+      // Render Connected Devices Table
       const tbody = document.getElementById('nodes-body');
       tbody.innerHTML = allDevices.map(d => {
         const isLocal = d.addr === localAddr;
@@ -1169,6 +1406,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     }
 
     initLayout();
+    loadCatalog();
     refresh();
     browseFiles('');
     setInterval(refresh, 4000);
@@ -1265,6 +1503,90 @@ pub async fn start_web_server(
                         "text/html; charset=utf-8",
                         SETTINGS_HTML.to_string(),
                     ),
+                    ("GET", "/api/plugins/catalog") => (
+                        "200 OK",
+                        "application/json",
+                        plugin_catalog_json(),
+                    ),
+                    ("GET", "/api/plugins/installed") => {
+                        let local_m = local_ref.lock().unwrap().clone();
+                        let peer_list: Vec<NodeManifest> =
+                            peers_ref.lock().unwrap().values().cloned().collect();
+                        let mut nodes = vec![local_m];
+                        nodes.extend(peer_list);
+
+                        let mut all_installed = Vec::new();
+                        let cmd = "/usr/local/bin/cyangrid-plugin list 2>/dev/null || echo '[]'".to_string();
+                        for n in nodes {
+                            if let Ok(out) = run_shell_on_target(&n.addr, cmd.clone(), &local_ref).await {
+                                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(out.trim()) {
+                                    for mut item in arr {
+                                        if let Some(obj) = item.as_object_mut() {
+                                            obj.insert("node_id".to_string(), serde_json::json!(n.node_id));
+                                            obj.insert("addr".to_string(), serde_json::json!(n.addr));
+                                        }
+                                        all_installed.push(item);
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::Value::Array(all_installed).to_string(),
+                        )
+                    }
+                    ("POST", "/api/plugins/install") => {
+                        match serde_json::from_str::<PluginInstallRequest>(body) {
+                            Ok(req) => {
+                                let cmd_res = if let Some(url) = req.custom_url.filter(|u| !u.trim().is_empty()) {
+                                    if !is_safe_url(&url) {
+                                        Err("Invalid or unsafe custom bundle URL".to_string())
+                                    } else {
+                                        Ok(format!("sudo /usr/local/bin/cyangrid-plugin install-url '{}'", url))
+                                    }
+                                } else if let Some(pid) = req.plugin_id.filter(|p| !p.trim().is_empty()) {
+                                    if !is_safe_ident(&pid) {
+                                        Err("Invalid plugin ID".to_string())
+                                    } else {
+                                        Ok(format!("sudo /usr/local/bin/cyangrid-plugin install {}", pid))
+                                    }
+                                } else {
+                                    Err("Provide either plugin_id or custom_url".to_string())
+                                };
+                                match cmd_res {
+                                    Ok(c) => match run_shell_on_target(&req.target_addr, c, &local_ref).await {
+                                        Ok(out) => {
+                                            push_log(&logs_ref, format!("Plugin install on {}: {}", req.target_addr, out));
+                                            ("200 OK", "text/plain", out)
+                                        }
+                                        Err(e) => ("400 Bad Request", "text/plain", e),
+                                    },
+                                    Err(e) => ("400 Bad Request", "text/plain", e),
+                                }
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                        }
+                    }
+                    ("POST", "/api/plugins/uninstall") => {
+                        match serde_json::from_str::<PluginUninstallRequest>(body) {
+                            Ok(req) => {
+                                if !is_safe_ident(&req.plugin_id) {
+                                    ("400 Bad Request", "text/plain", "Invalid plugin ID".to_string())
+                                } else {
+                                    let cmd = format!("sudo /usr/local/bin/cyangrid-plugin uninstall {}", req.plugin_id);
+                                    match run_shell_on_target(&req.target_addr, cmd, &local_ref).await {
+                                        Ok(out) => {
+                                            push_log(&logs_ref, format!("Plugin uninstall on {}: {}", req.target_addr, out));
+                                            ("200 OK", "text/plain", out)
+                                        }
+                                        Err(e) => ("400 Bad Request", "text/plain", e),
+                                    }
+                                }
+                            }
+                            Err(e) => ("400 Bad Request", "text/plain", format!("Invalid JSON: {e}")),
+                        }
+                    }
                     ("GET", "/api/status") => {
                         let local_m = local_ref.lock().unwrap().clone();
                         let peer_list: Vec<NodeManifest> =
@@ -1763,7 +2085,6 @@ pub async fn start_web_server(
                                 },
                             );
 
-                            // Weighted Heterogeneous CPU Distribution with Automatic Failover
                             if tr.kind == "cpu" && (tr.target == "weighted" || tr.target == "all") {
                                 let total_end = tr.end.unwrap_or(10_000_000).max(1);
                                 let mut eligible: Vec<NodeManifest> = std::iter::once(local_m.clone())
@@ -1833,7 +2154,6 @@ pub async fn start_web_server(
                                     }
                                 }
 
-                                // Automatic failover: re-run any failed chunk locally so the job still succeeds
                                 for (idx, (start, end)) in failed_slices.into_iter().enumerate() {
                                     failovers += 1;
                                     let retry_task = ComputeTask {
