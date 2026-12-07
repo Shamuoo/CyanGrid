@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable Wake-on-LAN (Magic Packet) on Ethernet Interfaces
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cyangrid-wol-enable
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
