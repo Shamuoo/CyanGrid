@@ -1,3 +1,4 @@
+mod files;
 mod manifest;
 mod net;
 mod probe;
