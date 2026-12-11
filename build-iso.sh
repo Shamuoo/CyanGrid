@@ -16,6 +16,12 @@ if [ "$EDITION" != "node" ] && [ "$EDITION" != "terminal" ]; then
   exit 1
 fi
 
+if [ "$EDITION" = "terminal" ]; then
+  DEFAULT_CAP=70
+else
+  DEFAULT_CAP=90
+fi
+
 case "$TARGET_ARCH" in
   amd64)
     DEBIAN_SUITE="trixie"
@@ -119,6 +125,7 @@ for pair in \
   "boot/cyangrid-wol-enable.sh:usr/local/bin/cyangrid-wol-enable:0755" \
   "boot/cyangrid-drive-lifecycle.sh:usr/local/bin/cyangrid-drive-lifecycle:0755" \
   "boot/cyangrid-hw-probe.sh:usr/local/bin/cyangrid-hw-probe:0755" \
+  "boot/cyangrid-plugin.sh:usr/local/bin/cyangrid-plugin:0755" \
   "boot/cyangrid.service:etc/systemd/system/cyangrid.service:0644" \
   "boot/cyangrid-hotkey.service:etc/systemd/system/cyangrid-hotkey.service:0644" \
   "boot/cyangrid-storage.service:etc/systemd/system/cyangrid-storage.service:0644" \
@@ -192,7 +199,8 @@ apt-get install -y --no-install-recommends \
   iproute2 \
   iputils-ping \
   whiptail \
-  python3
+  python3 \
+  sudo
 
 apt-get install -y --no-install-recommends mergerfs-tools 2>/dev/null || true
 
@@ -220,13 +228,7 @@ vm.vfs_cache_pressure=50
 SYSCTL
 
 # Write edition-specific default config
-if [ "${EDITION}" = "terminal" ]; then
-  DEFAULT_CAP=70
-else
-  DEFAULT_CAP=90
-fi
-
-cat > /etc/cyangrid/cyangrid-config.json <<CFG
+cat > /etc/cyangrid/cyangrid-config.json <<'CFG'
 {
   "node_name": "cyangrid-${EDITION}-${TARGET_ARCH}",
   "location": "",
@@ -258,8 +260,7 @@ if [ "${EDITION}" = "terminal" ]; then
     network-manager-gnome \
     firefox-esr \
     calamares \
-    calamares-settings-debian \
-    sudo
+    calamares-settings-debian
 
   if ! id -u cyangrid >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo,video,render cyangrid
