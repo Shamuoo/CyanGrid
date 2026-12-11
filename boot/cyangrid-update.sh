@@ -50,8 +50,8 @@ for a in d.get("assets", []):
 print(tag, aid)
 ' "$ASSET_NAME")
 
-if [ -z "$TAG" ] \vert{}\vert{} [ -z "$ASSET_ID" ]; then
-  echo "[CyanGrid Update] Release ${TAG:-unknown} does not have${ASSET_NAME} yet; skipping."
+if [ -z "$TAG" ] || [ -z "$ASSET_ID" ]; then
+  echo "[CyanGrid Update] Release ${TAG:-unknown} does not have ${ASSET_NAME} yet; skipping."
   exit 0
 fi
 
@@ -92,6 +92,7 @@ for script in \
   cyangrid-wol-enable \
   cyangrid-drive-lifecycle \
   cyangrid-hw-probe \
+  cyangrid-plugin \
   cyangrid-update
 do
   if [ -f "${TMP_DIR}/${script}" ]; then
