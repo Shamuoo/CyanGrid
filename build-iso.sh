@@ -16,6 +16,12 @@ if [ "$EDITION" != "node" ] && [ "$EDITION" != "terminal" ]; then
   exit 1
 fi
 
+if [ "$EDITION" = "terminal" ]; then
+  DEFAULT_CAP=70
+else
+  DEFAULT_CAP=90
+fi
+
 case "$TARGET_ARCH" in
   amd64)
     DEBIAN_SUITE="trixie"
@@ -192,7 +198,8 @@ apt-get install -y --no-install-recommends \
   iproute2 \
   iputils-ping \
   whiptail \
-  python3
+  python3 \
+  sudo
 
 apt-get install -y --no-install-recommends mergerfs-tools 2>/dev/null || true
 
@@ -220,13 +227,7 @@ vm.vfs_cache_pressure=50
 SYSCTL
 
 # Write edition-specific default config
-if [ "${EDITION}" = "terminal" ]; then
-  DEFAULT_CAP=70
-else
-  DEFAULT_CAP=90
-fi
-
-cat > /etc/cyangrid/cyangrid-config.json <<CFG
+cat > /etc/cyangrid/cyangrid-config.json <<'CFG'
 {
   "node_name": "cyangrid-${EDITION}-${TARGET_ARCH}",
   "location": "",
@@ -258,8 +259,7 @@ if [ "${EDITION}" = "terminal" ]; then
     network-manager-gnome \
     firefox-esr \
     calamares \
-    calamares-settings-debian \
-    sudo
+    calamares-settings-debian
 
   if ! id -u cyangrid >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo,video,render cyangrid
