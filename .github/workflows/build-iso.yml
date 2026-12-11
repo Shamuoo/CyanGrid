@@ -123,6 +123,7 @@ jobs:
           cp boot/cyangrid-wol-enable.sh ota-pkg/cyangrid-wol-enable || true
           cp boot/cyangrid-drive-lifecycle.sh ota-pkg/cyangrid-drive-lifecycle || true
           cp boot/cyangrid-hw-probe.sh ota-pkg/cyangrid-hw-probe || true
+          cp boot/cyangrid-plugin.sh ota-pkg/cyangrid-plugin || true
           tar -czf "cyangrid-update-${{ matrix.arch }}.tar.gz" -C ota-pkg .
 
       - name: Upload directly to GitHub Release (0 MB Actions storage)
